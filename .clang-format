@@ -1,0 +1,28 @@
+# Estilo do código do TCC: ALLMAN (chave { sozinha na linha de baixo), recuo de 4 espaços.
+# No VS Code: Shift+Alt+F formata o arquivo aberto com estas regras.
+BasedOnStyle: Microsoft
+Language: Cpp
+Standard: c++11
+BreakBeforeBraces: Allman
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 110
+IndentCaseLabels: true
+AccessModifierOffset: -4
+NamespaceIndentation: None
+PointerAlignment: Left
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortEnumsOnASingleLine: false
+AlignTrailingComments: true
+AlignConsecutiveMacros: Consecutive
+SpacesBeforeTrailingComments: 2
+ReflowComments: false
+SortIncludes: Never
+IncludeBlocks: Preserve
+Cpp11BracedListStyle: true
+MaxEmptyLinesToKeep: 1
