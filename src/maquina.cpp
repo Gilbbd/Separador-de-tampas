@@ -1,309 +1,347 @@
 // =====================================================================
-//  maquina.cpp - ajustes, medição, calibração, classificação,
-//  ciclo da esteira, contagem e emergência
+//  maquina.cpp - o "cérebro" da separadora
+//    1) ajustes salvos na memória      5) ciclo da separação na esteira
+//    2) conversão mm <-> micropassos   6) contagem para o relatório
+//    3) medição e calibração da cor    7) emergência, início e loop
+//    4) classificação de uma tampa
 // =====================================================================
 #include "projeto.h"
-#include <Preferences.h>
+#include <Preferences.h>  // memória NVS do ESP32 (não se apaga ao desligar)
 
 using namespace cormath;
 
 // =====================================================================
-//  1) AJUSTES SALVOS NA MEMÓRIA (NVS, biblioteca Preferences)
+//  1) AJUSTES SALVOS NA MEMÓRIA (NVS)
 // =====================================================================
-Ajustes ajustes;
+AjustesDaMaquina ajustes;  // a variável com todos os ajustes (o projeto.h avisa os outros arquivos)
 
-static Preferences memoria;
-static const char* NVS_ESPACO = "tcc";     // "pasta" dos dados da máquina na NVS
-static const uint32_t AJUSTES_VERSAO = 2;  // aumente se mudar a struct Ajustes (2 = servo por destino)
+static Preferences memoria_permanente;
+static const char* NOME_PASTA_NA_MEMORIA = "tcc";  // "pasta" onde os dados da máquina ficam guardados
+// Número da "versão" do formato dos ajustes. Se a struct AjustesDaMaquina mudar,
+// aumente este número: o ESP vai ignorar o que estava salvo no formato antigo.
+static const uint32_t VERSAO_DOS_AJUSTES = 3;  // 3 = ganhou o raio do rolo
 
-void ajustes_padrao()
+void ajustes_restaurar_padrao()
 {
-    ajustes.limiar_t_x10 = COR_T_X10_PADRAO;
-    ajustes.vel_mm_s = SEP_VEL_MM_S;
-    ajustes.vib_pct = SEP_VIB_PCT;
-    ajustes.ir_leitor_mm = SEP_IR1_LEITOR_MM;
-    ajustes.fim_mm = SEP_FIM_MM;
-    for (int k = 0; k < NUM_DESVIADORES; k++)
+    ajustes.limiar_cor_T_vezes_10 = PADRAO_LIMIAR_T_VEZES_10;
+    ajustes.velocidade_esteira_mm_s = PADRAO_VELOCIDADE_ESTEIRA_MM_S;
+    ajustes.potencia_vibracao_percentual = PADRAO_POTENCIA_VIBRACAO_PERCENTUAL;
+    ajustes.distancia_ir1_ate_leitor_mm = PADRAO_DISTANCIA_IR1_ATE_LEITOR_MM;
+    ajustes.distancia_leitor_ate_fim_mm = PADRAO_DISTANCIA_LEITOR_ATE_FIM_MM;
+    ajustes.raio_rolo_decimos_mm = RAIO_ROLO_PADRAO_DECIMOS_MM;
+    for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
     {
         // Desviadores igualmente espaçados: o 1º (metal) a 120 mm, os outros a cada 60 mm
-        ajustes.dist_mm[k] = SEP_DIST_1_MM + k * SEP_DIST_ENTRE_MM;
-        ajustes.us_repouso[k] = SERVO_US_REPOUSO_PADRAO;
-        ajustes.us_desvio[k] = SERVO_US_DESVIO_PADRAO;
-        ajustes.servo_canal[k] = k;  // padrão: destino k no canal k (metal no 0, branca no 1...)
+        ajustes.distancia_leitor_ate_desviador_mm[destino] =
+            PADRAO_DISTANCIA_ATE_1O_DESVIADOR_MM + destino * PADRAO_DISTANCIA_ENTRE_DESVIADORES_MM;
+        ajustes.pulso_servo_repouso_us[destino] = SERVO_PULSO_REPOUSO_PADRAO_US;
+        ajustes.pulso_servo_desvio_us[destino] = SERVO_PULSO_DESVIO_PADRAO_US;
+        ajustes.canal_servo_do_destino[destino] = destino;  // padrão: destino 0 no canal 0, destino 1 no 1...
     }
 }
 
-// Dois destinos no mesmo servo brigariam pelo mesmo desviador (um abre, o outro fecha).
-// Compara todos os pares; devolve o segundo destino do primeiro par repetido.
-int servo_repetido()
+// Dois destinos no mesmo canal brigariam pelo mesmo servo (um abre, o outro fecha).
+// Compara todos os pares e devolve o segundo destino do primeiro par repetido.
+int destino_com_servo_repetido()
 {
-    for (int a = 0; a < NUM_DESVIADORES; a++)
+    for (int destino_a = 0; destino_a < QUANTIDADE_DESVIADORES; destino_a++)
     {
-        for (int b = a + 1; b < NUM_DESVIADORES; b++)
+        for (int destino_b = destino_a + 1; destino_b < QUANTIDADE_DESVIADORES; destino_b++)
         {
-            if (ajustes.servo_canal[a] == ajustes.servo_canal[b])
+            if (ajustes.canal_servo_do_destino[destino_a] == ajustes.canal_servo_do_destino[destino_b])
             {
-                return b;
+                return destino_b;
             }
         }
     }
-    return -1;
+    return -1;  // nenhum repetido
 }
 
-bool ajustes_salvar()
+bool ajustes_salvar_na_memoria()
 {
-    memoria.begin(NVS_ESPACO, false);  // false = leitura e escrita
-    memoria.putUInt("aj_versao", AJUSTES_VERSAO);
-    const size_t gravados = memoria.putBytes("ajustes", &ajustes, sizeof(ajustes));
-    memoria.end();
-    return gravados == sizeof(ajustes);
+    memoria_permanente.begin(NOME_PASTA_NA_MEMORIA, false);  // false = vai escrever
+    memoria_permanente.putUInt("aj_versao", VERSAO_DOS_AJUSTES);
+    // Grava a struct inteira de uma vez, como um bloco de bytes
+    const size_t bytes_gravados = memoria_permanente.putBytes("ajustes", &ajustes, sizeof(ajustes));
+    memoria_permanente.end();
+    return bytes_gravados == sizeof(ajustes);
 }
 
-static void ajustes_carregar()
+static void ajustes_carregar_da_memoria()
 {
-    ajustes_padrao();                 // se não houver nada salvo (ou for de outra versão), fica o padrão
-    memoria.begin(NVS_ESPACO, true);  // true = só leitura
-    if (memoria.getUInt("aj_versao", 0) == AJUSTES_VERSAO &&
-        memoria.getBytesLength("ajustes") == sizeof(ajustes))
+    ajustes_restaurar_padrao();  // se não houver nada salvo (ou for de outra versão), fica o padrão
+    memoria_permanente.begin(NOME_PASTA_NA_MEMORIA, true);  // true = só leitura
+    const bool versao_certa = memoria_permanente.getUInt("aj_versao", 0) == VERSAO_DOS_AJUSTES;
+    const bool tamanho_certo = memoria_permanente.getBytesLength("ajustes") == sizeof(ajustes);
+    if (versao_certa && tamanho_certo)
     {
-        memoria.getBytes("ajustes", &ajustes, sizeof(ajustes));
+        memoria_permanente.getBytes("ajustes", &ajustes, sizeof(ajustes));
     }
-    memoria.end();
+    memoria_permanente.end();
 }
 
 // =====================================================================
-//  2) MEDIÇÃO DE UMA TAMPA
+//  2) CONVERSÃO ENTRE MICROPASSOS DO MOTOR E MILÍMETROS DE ESTEIRA
+//
+//  Uma volta do rolo anda o comprimento da circunferência: 2 × π × raio.
+//  Uma volta do rolo também é MICROPASSOS_POR_VOLTA_DO_ROLO micropassos (1600).
+//  Então:  mm por micropasso = 2 × π × raio / 1600
+//  Ex.: raio 17,5 mm -> 2 × 3,1416 × 17,5 / 1600 = 0,0687 mm por micropasso
 // =====================================================================
-bool medir_tampa(Medida& m)
+float milimetros_por_micropasso()
 {
-    if (!sensor_cor_pronto())
+    const float raio_mm = ajustes.raio_rolo_decimos_mm / 10.0f;  // 175 décimos -> 17,5 mm
+    const float comprimento_uma_volta_mm = 2.0f * (float)PI * raio_mm;
+    return comprimento_uma_volta_mm / (float)MICROPASSOS_POR_VOLTA_DO_ROLO;
+}
+
+int32_t milimetros_para_micropassos(float milimetros)
+{
+    return (int32_t)lroundf(milimetros / milimetros_por_micropasso());  // arredonda para o inteiro mais perto
+}
+
+float micropassos_para_milimetros(int32_t micropassos)
+{
+    return (float)micropassos * milimetros_por_micropasso();
+}
+
+// =====================================================================
+//  3a) MEDIÇÃO DE UMA TAMPA
+// =====================================================================
+bool medir_tampa_sob_sensor(MedidaDaTampa& medida)
+{
+    if (!sensor_cor_esta_pronto())
     {
         return false;
     }
 
     // Liga o LED (se estava apagado) e espera a luz estabilizar
-    const bool led_antes = led_iluminacao_ligado();
-    if (!led_antes)
+    const bool led_ja_estava_ligado = led_iluminacao_esta_ligado();
+    if (!led_ja_estava_ligado)
     {
-        led_iluminacao(true);
-        delay(LED_ESPERA_MS);
+        led_iluminacao_ligar(true);
+        delay(LED_TEMPO_PARA_ESTABILIZAR_MS);
     }
 
-    // Faz LEITURAS_POR_TAMPA leituras seguidas (≈ 50 ms cada)
-    LeituraCrua L[LEITURAS_POR_TAMPA];
-    bool ok = true;
-    for (int k = 0; k < LEITURAS_POR_TAMPA && ok; k++)
+    // Faz LEITURAS_POR_TAMPA leituras seguidas (cerca de 50 ms cada)
+    LeituraSensorCor leituras[LEITURAS_POR_TAMPA];
+    bool todas_leituras_ok = true;
+    for (int numero_leitura = 0; numero_leitura < LEITURAS_POR_TAMPA && todas_leituras_ok; numero_leitura++)
     {
-        ok = sensor_cor_ler(L[k]);
+        todas_leituras_ok = sensor_cor_fazer_leitura(leituras[numero_leitura]);
     }
-    if (!led_antes)
+    if (!led_ja_estava_ligado)
     {
-        led_iluminacao(false);
+        led_iluminacao_ligar(false);  // devolve o LED como estava
     }
-    if (!ok)
+    if (!todas_leituras_ok)
     {
         return false;
     }
 
-    // Para cada canal, fica a MEDIANA das leituras (uma leitura ruim não estraga)
-    // e normaliza: I = C / (ganho × t_int), que não depende do ganho escolhido.
-    m.saturada = false;
-    for (int i = 0; i < NUM_CANAIS; i++)
+    // Para cada canal: fica a MEDIANA das leituras (uma leitura ruim não estraga o resultado)
+    // e normaliza (divide pelo ganho e pelo tempo), para não depender da configuração.
+    for (int canal = 0; canal < QUANTIDADE_CANAIS; canal++)
     {
-        float v[LEITURAS_POR_TAMPA];
-        for (int k = 0; k < LEITURAS_POR_TAMPA; k++)
+        float valores_do_canal[LEITURAS_POR_TAMPA];
+        for (int numero_leitura = 0; numero_leitura < LEITURAS_POR_TAMPA; numero_leitura++)
         {
-            v[k] = L[k].f[i];
+            valores_do_canal[numero_leitura] = leituras[numero_leitura].canais_f1_a_f8[canal];
         }
-        const float c = mediana(v, LEITURAS_POR_TAMPA);
-        m.f[i] = (uint16_t)c;
-        m.I[i] = normalizar(c, sensor_cor_ganho_x(), sensor_cor_tint_ms());
+        const float contagem_mediana = mediana(valores_do_canal, LEITURAS_POR_TAMPA);
+        medida.contagens_f1_a_f8[canal] = (uint16_t)contagem_mediana;
+        medida.intensidades[canal] =
+            normalizar(contagem_mediana, sensor_cor_ganho_multiplicador(), sensor_cor_tempo_integracao_ms());
     }
-    for (int k = 0; k < LEITURAS_POR_TAMPA; k++)
+    // Se qualquer leitura saturou, a medida inteira fica marcada como saturada
+    medida.saturou = false;
+    for (int numero_leitura = 0; numero_leitura < LEITURAS_POR_TAMPA; numero_leitura++)
     {
-        m.saturada = m.saturada || L[k].saturada;
+        medida.saturou = medida.saturou || leituras[numero_leitura].saturou;
     }
 
-    // z = (p1..p8, ln B): a "impressão digital" da cor
-    ok = calcular_z(m.I, m.z);
-    m.B = ok ? expf(m.z[NUM_CANAIS]) : 0.0f;
-    return ok;
+    // Impressão digital da cor: 8 proporções + ln(brilho)
+    const bool calculou = calcular_impressao_digital(medida.intensidades, medida.impressao_digital);
+    // O último número é ln(B); exp() desfaz o logaritmo e devolve o brilho B
+    medida.brilho_total = calculou ? expf(medida.impressao_digital[QUANTIDADE_CANAIS]) : 0.0f;
+    return calculou;
 }
 
 // =====================================================================
-//  3) CALIBRAÇÃO DAS CORES
-//  CAL_AMOSTRAS tampas por cor -> modelo: μ = mediana, σ = 1,4826 × MAD
+//  3b) CALIBRAÇÃO DAS CORES
+//  Mede AMOSTRAS_PARA_CALIBRAR_COR tampas de uma cor e cria o "modelo" dela.
 // =====================================================================
-static Modelo modelos[NUM_CORES];
-static int cal_cor = -1;                     // cor sendo calibrada (-1 = nenhuma)
-static int cal_n = 0;                        // amostras já medidas
-static float cal_z[CAL_AMOSTRAS][NUM_COMP];  // as amostras
+static ModeloDaCor modelos_das_cores[QUANTIDADE_CORES];
+static int cor_sendo_calibrada = -1;      // -1 = nenhuma calibração em andamento
+static int amostras_ja_medidas = 0;
+static float amostras_medidas[AMOSTRAS_PARA_CALIBRAR_COR][TAMANHO_IMPRESSAO_DIGITAL];
 
-static void chave_da_cor(int cor, char* chave)
+// Nome da "gaveta" de cada cor na memória: "cor0", "cor1"...
+static void montar_nome_na_memoria(int numero_cor, char* nome_saida)
 {
-    snprintf(chave, 8, "cor%d", cor);  // "cor0", "cor1"...
+    snprintf(nome_saida, 8, "cor%d", numero_cor);
 }
 
-static void modelos_carregar()
+static void modelos_carregar_da_memoria()
 {
-    char chave[8];
-    memoria.begin(NVS_ESPACO, true);
-    for (int c = 0; c < NUM_CORES; c++)
+    char nome_na_memoria[8];
+    memoria_permanente.begin(NOME_PASTA_NA_MEMORIA, true);
+    for (int cor = 0; cor < QUANTIDADE_CORES; cor++)
     {
-        modelos[c].valido = false;
-        chave_da_cor(c, chave);
-        if (memoria.getBytesLength(chave) == sizeof(Modelo))
+        modelos_das_cores[cor].valido = false;
+        montar_nome_na_memoria(cor, nome_na_memoria);
+        if (memoria_permanente.getBytesLength(nome_na_memoria) == sizeof(ModeloDaCor))
         {
-            memoria.getBytes(chave, &modelos[c], sizeof(Modelo));
+            memoria_permanente.getBytes(nome_na_memoria, &modelos_das_cores[cor], sizeof(ModeloDaCor));
         }
     }
-    memoria.end();
+    memoria_permanente.end();
 }
 
-static bool modelo_salvar(int cor)
+static bool modelo_salvar_na_memoria(int numero_cor)
 {
-    char chave[8];
-    chave_da_cor(cor, chave);
-    memoria.begin(NVS_ESPACO, false);
-    const size_t gravados = memoria.putBytes(chave, &modelos[cor], sizeof(Modelo));
-    memoria.end();
-    return gravados == sizeof(Modelo);
+    char nome_na_memoria[8];
+    montar_nome_na_memoria(numero_cor, nome_na_memoria);
+    memoria_permanente.begin(NOME_PASTA_NA_MEMORIA, false);
+    const size_t bytes_gravados =
+        memoria_permanente.putBytes(nome_na_memoria, &modelos_das_cores[numero_cor], sizeof(ModeloDaCor));
+    memoria_permanente.end();
+    return bytes_gravados == sizeof(ModeloDaCor);
 }
 
-bool cor_calibrada(int cor)
+bool cor_esta_calibrada(int numero_cor)
 {
-    return cor >= 0 && cor < NUM_CORES && modelos[cor].valido;
+    return numero_cor >= 0 && numero_cor < QUANTIDADE_CORES && modelos_das_cores[numero_cor].valido;
 }
 
-const Modelo& modelo_da_cor(int cor)
+void calibracao_comecar(int numero_cor)
 {
-    return modelos[cor];
+    cor_sendo_calibrada = numero_cor;
+    amostras_ja_medidas = 0;
 }
 
-void calibracao_comecar(int cor)
+int calibracao_amostras_ja_medidas()
 {
-    cal_cor = cor;
-    cal_n = 0;
+    return amostras_ja_medidas;
 }
 
-int calibracao_amostras()
+// Mede UMA amostra. Quando completar todas, calcula o modelo, salva e devolve true.
+bool calibracao_medir_uma_amostra(char* mensagem_para_tela, int tamanho_mensagem)
 {
-    return cal_n;
-}
-
-// Mede UMA amostra. Quando completar CAL_AMOSTRAS, calcula o modelo, salva e devolve true.
-// 'msg' recebe um texto curto para a tela.
-bool calibracao_medir(char* msg, int tam)
-{
-    if (cal_cor < 0 || cal_cor >= NUM_CORES)
+    if (cor_sendo_calibrada < 0 || cor_sendo_calibrada >= QUANTIDADE_CORES)
     {
-        snprintf(msg, tam, "Cor invalida");
+        snprintf(mensagem_para_tela, tamanho_mensagem, "Cor invalida");
         return false;
     }
-    if (cal_n >= CAL_AMOSTRAS)
+    if (amostras_ja_medidas >= AMOSTRAS_PARA_CALIBRAR_COR)
     {
-        cal_n = 0;  // já tinha terminado: um clique novo recomeça
+        amostras_ja_medidas = 0;  // já tinha terminado: um clique novo recomeça a calibração
     }
 
-    Medida m;
-    if (!medir_tampa(m))
+    MedidaDaTampa medida;
+    if (!medir_tampa_sob_sensor(medida))
     {
-        snprintf(msg, tam, "Falha na leitura");
+        snprintf(mensagem_para_tela, tamanho_mensagem, "Falha na leitura");
         return false;
     }
-    if (m.saturada)
+    if (medida.saturou)
     {
-        snprintf(msg, tam, "Saturou: baixe ganho");
-        return false;
+        snprintf(mensagem_para_tela, tamanho_mensagem, "Saturou: baixe ganho");
+        return false;  // amostra saturada não serve: não conta
     }
-    memcpy(cal_z[cal_n], m.z, sizeof(m.z));
-    cal_n++;
-    if (cal_n < CAL_AMOSTRAS)
+    // Guarda a impressão digital desta amostra
+    memcpy(amostras_medidas[amostras_ja_medidas], medida.impressao_digital, sizeof(medida.impressao_digital));
+    amostras_ja_medidas++;
+    if (amostras_ja_medidas < AMOSTRAS_PARA_CALIBRAR_COR)
     {
-        snprintf(msg, tam, "Ok! brilho B=%.0f", m.B);
-        return false;
+        snprintf(mensagem_para_tela, tamanho_mensagem, "Ok! brilho B=%.0f", medida.brilho_total);
+        return false;  // ainda faltam amostras
     }
 
-    // Completou: μ = mediana e σ = 1,4826 × MAD de cada componente (com piso)
-    Modelo novo;
-    if (!modelo_calibrar(cal_z, cal_n, COR_PISO_PROP, COR_PISO_LNB, novo))
+    // Completou todas as amostras: calcula o modelo (valor típico e variação)
+    ModeloDaCor modelo_novo;
+    if (!calibrar_modelo(amostras_medidas, amostras_ja_medidas, DESVIO_MINIMO_PROPORCOES, DESVIO_MINIMO_BRILHO,
+                         modelo_novo))
     {
-        snprintf(msg, tam, "Erro no calculo");
+        snprintf(mensagem_para_tela, tamanho_mensagem, "Erro no calculo");
         return false;
     }
-    modelos[cal_cor] = novo;
-    snprintf(msg, tam, modelo_salvar(cal_cor) ? "SALVA na memoria!" : "Erro ao salvar");
+    modelos_das_cores[cor_sendo_calibrada] = modelo_novo;
+    const bool salvou = modelo_salvar_na_memoria(cor_sendo_calibrada);
+    snprintf(mensagem_para_tela, tamanho_mensagem, salvou ? "SALVA na memoria!" : "Erro ao salvar");
     return true;
 }
 
-void calibracao_apagar(int cor)
+void calibracao_apagar_cor(int numero_cor)
 {
-    if (cor < 0 || cor >= NUM_CORES)
+    if (numero_cor < 0 || numero_cor >= QUANTIDADE_CORES)
     {
         return;
     }
-    char chave[8];
-    chave_da_cor(cor, chave);
-    modelos[cor].valido = false;
-    memoria.begin(NVS_ESPACO, false);
-    memoria.remove(chave);
-    memoria.end();
+    char nome_na_memoria[8];
+    montar_nome_na_memoria(numero_cor, nome_na_memoria);
+    modelos_das_cores[numero_cor].valido = false;
+    memoria_permanente.begin(NOME_PASTA_NA_MEMORIA, false);
+    memoria_permanente.remove(nome_na_memoria);
+    memoria_permanente.end();
 }
 
 // =====================================================================
 //  4) CLASSIFICAÇÃO
-//  Metal tem prioridade. Senão, aceita a cor mais próxima se D <= T e se a
-//  segunda estiver pelo menos COR_MARGEM vezes mais longe.
+//  Metal tem prioridade. Se não for metal, decide a cor pela distância.
 // =====================================================================
-bool classificar_tampa(Resultado& r)
+bool classificar_tampa_sob_sensor(ResultadoDaTampa& resultado)
 {
-    memset(&r, 0, sizeof(r));  // começa tudo zerado (se a leitura falhar, o CSV sai com zeros)
-    r.metal = metal_confirmado();
-    r.leitura_ok = medir_tampa(r.medida);
-    if (r.leitura_ok)
+    memset(&resultado, 0, sizeof(resultado));  // começa tudo zerado
+    resultado.tem_metal = sensor_indutivo_confirma_metal();
+    resultado.leitura_ok = medir_tampa_sob_sensor(resultado.medida);
+    if (resultado.leitura_ok)
     {
-        const float T = ajustes.limiar_t_x10 / 10.0f;
-        r.decisao = decidir(modelos, NUM_CORES, r.medida.z, T, COR_MARGEM, r.dist);
+        const float limiar_T = ajustes.limiar_cor_T_vezes_10 / 10.0f;  // 60 -> 6,0
+        resultado.decisao = decidir_cor(modelos_das_cores, QUANTIDADE_CORES, resultado.medida.impressao_digital,
+                                        limiar_T, MARGEM_ENTRE_CORES, resultado.distancia_ate_cada_cor);
     }
     else
     {
-        r.decisao.cor = -1;
-        r.decisao.melhor = -1;
-        r.decisao.d_min = 1e30f;
-        r.decisao.d_segunda = 1e30f;
-        r.decisao.motivo = DEC_SEM_MODELO;
-        for (int c = 0; c < NUM_CORES; c++)
+        // Leitura falhou: preenche como "nenhuma cor"
+        resultado.decisao.cor_aceita = -1;
+        resultado.decisao.cor_mais_parecida = -1;
+        resultado.decisao.menor_distancia = 1e30f;
+        resultado.decisao.segunda_distancia = 1e30f;
+        resultado.decisao.motivo = MOTIVO_SEM_CALIBRACAO;
+        for (int cor = 0; cor < QUANTIDADE_CORES; cor++)
         {
-            r.dist[c] = -1.0f;
+            resultado.distancia_ate_cada_cor[cor] = -1.0f;
         }
     }
 
-    if (r.metal)
+    // Escolhe o destino: metal > cor reconhecida > indefinida
+    if (resultado.tem_metal)
     {
-        r.destino = DEST_METAL;
+        resultado.destino = DESTINO_METAL;
     }
-    else if (r.decisao.cor >= 0)
+    else if (resultado.decisao.cor_aceita >= 0)
     {
-        r.destino = DESTINO_DA_COR(r.decisao.cor);
+        resultado.destino = DESTINO_DA_COR(resultado.decisao.cor_aceita);
     }
     else
     {
-        r.destino = DEST_INDEFINIDA;
+        resultado.destino = DESTINO_INDEFINIDA;
     }
-    return r.leitura_ok;
+    return resultado.leitura_ok;
 }
 
-const char* motivo_texto(int motivo)
+const char* texto_do_motivo(int motivo)
 {
     switch (motivo)
     {
-        case DEC_OK:
+        case MOTIVO_COR_ACEITA:
             return "aceita";
-        case DEC_SEM_MODELO:
+        case MOTIVO_SEM_CALIBRACAO:
             return "sem calibracao";
-        case DEC_LONGE:
+        case MOTIVO_LONGE_DE_TODAS:
             return "longe (D>T)";
-        case DEC_AMBIGUA:
+        case MOTIVO_AMBIGUA:
             return "ambigua";
         default:
             return "?";
@@ -311,115 +349,124 @@ const char* motivo_texto(int motivo)
 }
 
 // =====================================================================
-//  5) CICLO DE SEPARAÇÃO
-//  ANDANDO -> (IR1 vê a tampa) -> INDO_AO_LEITOR -> (parou) -> ASSENTANDO
-//  -> (mede e decide) -> ANDANDO
-//  A fila guarda a posição do motor na leitura e o destino de cada tampa:
-//  andou_mm = (pos_agora - pos_leitura) × mm_por_micropasso
+//  5) CICLO DA SEPARAÇÃO (máquina de estados)
+//
+//   ESPERANDO_TAMPA --(IR1 viu a tampa)--> LEVANDO_AO_LEITOR
+//   LEVANDO_AO_LEITOR --(esteira parou)--> ASSENTANDO
+//   ASSENTANDO --(passou o tempo: mede e decide)--> ESPERANDO_TAMPA
+//
+//  Rastreamento: quando a tampa é lida, guardamos a POSIÇÃO DO MOTOR naquele
+//  momento. Depois, a distância que ela andou é:
+//     andou_mm = (posição_agora - posição_na_leitura) × mm_por_micropasso
+//  Quando andou_mm chega perto da distância do desviador dela, ele abre.
 // =====================================================================
-enum EstadoSeparacao
+enum EstadoDaSeparacao
 {
-    SEP_PARADA,
-    SEP_ANDANDO,
-    SEP_INDO_AO_LEITOR,
-    SEP_ASSENTANDO
+    SEPARACAO_PARADA,
+    SEPARACAO_ESPERANDO_TAMPA,
+    SEPARACAO_LEVANDO_AO_LEITOR,
+    SEPARACAO_ASSENTANDO
 };
 
 struct TampaNaEsteira
 {
-    int32_t pos_leitura;  // posição do motor (micropassos) quando a tampa foi lida
-    uint8_t destino;
+    int32_t posicao_motor_na_leitura;  // posição do motor (micropassos) quando a tampa foi lida
+    uint8_t destino;                   // para onde ela vai
 };
 
-static int estado = SEP_PARADA;
-static TampaNaEsteira fila[SEP_FILA_MAX];
-static int fila_n = 0;
-static bool desviador_aberto[NUM_DESVIADORES];
-static bool alimentador_ligado = false;
-static int32_t pos_ultima_leitura = 0;
-static bool ir1_antes = false;
-static uint32_t t_ir1 = 0;
-static uint32_t t_parou = 0;
-static uint32_t vel_testes_hz = STEPPER_VEL_HZ;  // velocidade dos testes, restaurada ao parar
+static int estado_separacao = SEPARACAO_PARADA;
+static TampaNaEsteira fila_de_tampas[MAXIMO_TAMPAS_NA_ESTEIRA];
+static int quantidade_na_fila = 0;
+static bool desviador_esta_atravessado[QUANTIDADE_DESVIADORES];
+static bool alimentador_esta_ligado = false;
+static int32_t posicao_motor_ultima_leitura = 0;
+static bool ir1_via_tampa_antes = false;              // para perceber a "chegada" (borda)
+static uint32_t momento_ir1_viu_tampa_ms = 0;
+static uint32_t momento_esteira_parou_ms = 0;
+static uint32_t velocidade_dos_testes = ESTEIRA_VELOCIDADE_TESTES_MICROPASSOS_S;  // restaurada ao parar
 
-static Resultado ultima;
-static bool tem_ultima = false;
+static ResultadoDaTampa ultima_tampa;
+static bool tem_ultima_tampa = false;
 
-// Contagem por destino (relatório)
-static uint32_t cont[NUM_DESTINOS];
-static uint32_t soma_ciclos_ms = 0;
-static uint32_t tempo_rodando_ms = 0;  // soma das vezes em que a separação rodou
-static uint32_t inicio_rodando_ms = 0;
+// Contagem por destino (vai para o relatório)
+static uint32_t contagem_por_destino[QUANTIDADE_DESTINOS];
+static uint32_t soma_dos_tempos_de_ciclo_ms = 0;
+static uint32_t tempo_acumulado_separando_ms = 0;  // soma de todas as vezes que a separação rodou
+static uint32_t momento_inicio_separacao_ms = 0;
 
-static void alimentador(bool ligar)
+static void alimentador_ligar(bool ligar)
 {
-    if (ligar == alimentador_ligado)
+    if (ligar == alimentador_esta_ligado)
     {
-        return;
+        return;  // já está assim: não precisa mexer
     }
-    alimentador_ligado = ligar;
-    const uint8_t pct = ligar ? (uint8_t)ajustes.vib_pct : 0;
-    vibracao_definir(1, pct);
-    vibracao_definir(2, pct);
+    alimentador_esta_ligado = ligar;
+    const uint8_t potencia = ligar ? (uint8_t)ajustes.potencia_vibracao_percentual : 0;
+    vibracao_definir_potencia(1, potencia);
+    vibracao_definir_potencia(2, potencia);
 }
 
-static void desviador(int k, bool abrir)
+static void desviador_posicionar(int destino, bool atravessar)
 {
-    desviador_aberto[k] = abrir;
-    const uint8_t canal = (uint8_t)ajustes.servo_canal[k];  // o servo escolhido para este destino
-    servo_escrever_us(canal, (uint16_t)(abrir ? ajustes.us_desvio[k] : ajustes.us_repouso[k]));
+    desviador_esta_atravessado[destino] = atravessar;
+    const uint8_t canal = (uint8_t)ajustes.canal_servo_do_destino[destino];
+    const int32_t pulso = atravessar ? ajustes.pulso_servo_desvio_us[destino] : ajustes.pulso_servo_repouso_us[destino];
+    servo_mover_para_pulso(canal, (uint16_t)pulso);
 }
 
-static void csv_cabecalho()
+// Linhas "CSV;" no Serial: copiando para uma planilha dá para analisar os testes
+static void imprimir_cabecalho_csv()
 {
-    Serial.print("CSV;t_ms;metal");
-    for (int i = 1; i <= 8; i++)
+    Serial.print("CSV;tempo_ms;metal");
+    for (int canal = 1; canal <= 8; canal++)
     {
-        Serial.printf(";F%d", i);
+        Serial.printf(";F%d", canal);
     }
-    Serial.print(";B");
-    for (int c = 0; c < NUM_CORES; c++)
+    Serial.print(";brilho");
+    for (int cor = 0; cor < QUANTIDADE_CORES; cor++)
     {
-        Serial.printf(";D_%s", NOMES_DESTINO[DESTINO_DA_COR(c)]);
+        Serial.printf(";D_%s", NOME_DO_DESTINO[DESTINO_DA_COR(cor)]);
     }
     Serial.println(";destino;motivo;ciclo_ms");
 }
 
-static void csv_linha(const Resultado& r)
+static void imprimir_linha_csv(const ResultadoDaTampa& resultado)
 {
-    Serial.printf("CSV;%lu;%d", (unsigned long)millis(), r.metal ? 1 : 0);
-    for (int i = 0; i < 8; i++)
+    Serial.printf("CSV;%lu;%d", (unsigned long)millis(), resultado.tem_metal ? 1 : 0);
+    for (int canal = 0; canal < 8; canal++)
     {
-        Serial.printf(";%u", r.medida.f[i]);
+        Serial.printf(";%u", resultado.medida.contagens_f1_a_f8[canal]);
     }
-    Serial.printf(";%.2f", r.medida.B);
-    for (int c = 0; c < NUM_CORES; c++)
+    Serial.printf(";%.2f", resultado.medida.brilho_total);
+    for (int cor = 0; cor < QUANTIDADE_CORES; cor++)
     {
-        Serial.printf(";%.2f", r.dist[c]);
+        Serial.printf(";%.2f", resultado.distancia_ate_cada_cor[cor]);
     }
-    Serial.printf(";%s;%s;%lu\n", NOMES_DESTINO[r.destino],
-                  r.leitura_ok ? motivo_texto(r.decisao.motivo) : "falha", (unsigned long)r.ciclo_ms);
+    Serial.printf(";%s;%s;%lu\n", NOME_DO_DESTINO[resultado.destino],
+                  resultado.leitura_ok ? texto_do_motivo(resultado.decisao.motivo) : "falha",
+                  (unsigned long)resultado.tempo_do_ciclo_ms);
 }
 
-// A tampa está parada sob o sensor: mede, decide, conta e põe na fila
+// A tampa está parada embaixo do sensor: mede, decide, conta e põe na fila
 static void ler_tampa_no_leitor()
 {
-    Resultado r;
-    classificar_tampa(r);
-    r.ciclo_ms = millis() - t_ir1;
+    ResultadoDaTampa resultado;
+    classificar_tampa_sob_sensor(resultado);
+    resultado.tempo_do_ciclo_ms = millis() - momento_ir1_viu_tampa_ms;
 
-    cont[r.destino]++;
-    soma_ciclos_ms += r.ciclo_ms;
-    ultima = r;
-    tem_ultima = true;
-    csv_linha(r);
+    contagem_por_destino[resultado.destino]++;
+    soma_dos_tempos_de_ciclo_ms += resultado.tempo_do_ciclo_ms;
+    ultima_tampa = resultado;
+    tem_ultima_tampa = true;
+    imprimir_linha_csv(resultado);
 
-    pos_ultima_leitura = esteira_posicao();
-    if (fila_n < SEP_FILA_MAX)
+    // Anota onde o motor estava, para saber depois quanto a tampa andou
+    posicao_motor_ultima_leitura = esteira_posicao_atual();
+    if (quantidade_na_fila < MAXIMO_TAMPAS_NA_ESTEIRA)
     {
-        fila[fila_n].pos_leitura = pos_ultima_leitura;
-        fila[fila_n].destino = (uint8_t)r.destino;
-        fila_n++;
+        fila_de_tampas[quantidade_na_fila].posicao_motor_na_leitura = posicao_motor_ultima_leitura;
+        fila_de_tampas[quantidade_na_fila].destino = (uint8_t)resultado.destino;
+        quantidade_na_fila++;
     }
     else
     {
@@ -430,120 +477,124 @@ static void ler_tampa_no_leitor()
 // Abre o desviador de quem está chegando e tira da fila quem já caiu na caixa
 static void atualizar_desviadores()
 {
-    const int32_t pos = esteira_posicao();
-    bool abrir[NUM_DESVIADORES] = {false};
-    int j = 0;
-    for (int i = 0; i < fila_n; i++)
+    const int32_t posicao_agora = esteira_posicao_atual();
+    bool deve_atravessar[QUANTIDADE_DESVIADORES] = {false};
+    int tampas_que_continuam = 0;  // usado para "compactar" a fila
+    for (int i = 0; i < quantidade_na_fila; i++)
     {
-        const TampaNaEsteira t = fila[i];
-        const float andou_mm = micropassos_para_mm(pos - t.pos_leitura);
-        bool continua = true;
-        if (t.destino < NUM_DESVIADORES)
+        const TampaNaEsteira tampa = fila_de_tampas[i];
+        const float andou_mm = micropassos_para_milimetros(posicao_agora - tampa.posicao_motor_na_leitura);
+        bool tampa_ainda_na_esteira;
+        if (tampa.destino < QUANTIDADE_DESVIADORES)
         {
-            // Janela do desviador: de (d - ANTES) até (d + DEPOIS) milímetros depois do leitor
-            const float d = (float)ajustes.dist_mm[t.destino];
-            if (andou_mm >= d - SEP_ANTES_MM && andou_mm <= d + SEP_DEPOIS_MM)
+            // Janela do desviador: de (distância - ANTES) até (distância + DEPOIS)
+            const float distancia_desviador = (float)ajustes.distancia_leitor_ate_desviador_mm[tampa.destino];
+            const bool entrou_na_janela = andou_mm >= distancia_desviador - DESVIADOR_ABRE_ANTES_MM;
+            const bool saiu_da_janela = andou_mm > distancia_desviador + DESVIADOR_FECHA_DEPOIS_MM;
+            if (entrou_na_janela && !saiu_da_janela)
             {
-                abrir[t.destino] = true;
+                deve_atravessar[tampa.destino] = true;
             }
-            continua = (andou_mm <= d + SEP_DEPOIS_MM);
+            tampa_ainda_na_esteira = !saiu_da_janela;  // saiu da janela = já caiu na caixa
         }
         else
         {
-            continua = (andou_mm <= (float)ajustes.fim_mm);  // indefinida: cai no fim
+            // Indefinida: não tem desviador, sai da fila quando chega no fim da esteira
+            tampa_ainda_na_esteira = (andou_mm <= (float)ajustes.distancia_leitor_ate_fim_mm);
         }
-        if (continua)
+        if (tampa_ainda_na_esteira)
         {
-            fila[j++] = t;  // compacta a fila sem as tampas que já saíram
+            fila_de_tampas[tampas_que_continuam++] = tampa;  // mantém na fila (sem buracos)
         }
     }
-    fila_n = j;
+    quantidade_na_fila = tampas_que_continuam;
 
-    // Só manda comando ao servo quando o estado muda
-    for (int k = 0; k < NUM_DESVIADORES; k++)
+    // Só manda comando ao servo quando a posição precisa mudar (economiza o I2C)
+    for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
     {
-        if (abrir[k] != desviador_aberto[k])
+        if (deve_atravessar[destino] != desviador_esta_atravessado[destino])
         {
-            desviador(k, abrir[k]);
+            desviador_posicionar(destino, deve_atravessar[destino]);
         }
     }
 }
 
 void separacao_iniciar()
 {
-    if (estado != SEP_PARADA || maquina_em_emergencia())
+    if (estado_separacao != SEPARACAO_PARADA || maquina_em_emergencia())
     {
-        return;
+        return;  // já está rodando ou em emergência
     }
-    const int repetido = servo_repetido();
-    if (repetido >= 0)
+    const int destino_repetido = destino_com_servo_repetido();
+    if (destino_repetido >= 0)
     {
         Serial.printf("Separacao NAO iniciada: %s usa o mesmo servo de outro destino.\n",
-                      NOMES_DESTINO[repetido]);
+                      NOME_DO_DESTINO[destino_repetido]);
         return;
     }
-    vel_testes_hz = esteira_velocidade();
-    esteira_definir_velocidade((uint32_t)mm_para_micropassos((float)ajustes.vel_mm_s));
-    if (servos_prontos())
+    // Guarda a velocidade dos testes e usa a velocidade da separação (mm/s -> micropassos/s)
+    velocidade_dos_testes = esteira_velocidade_atual();
+    esteira_definir_velocidade((uint32_t)milimetros_para_micropassos((float)ajustes.velocidade_esteira_mm_s));
+    if (servos_estao_prontos())
     {
-        for (int k = 0; k < NUM_DESVIADORES; k++)
+        for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
         {
-            desviador(k, false);  // todos os desviadores abertos (fora da esteira)
+            desviador_posicionar(destino, false);  // todos os desviadores fora da esteira
         }
     }
-    led_iluminacao(true);
-    ir1_antes = false;  // se já houver tampa na frente do IR1, ela conta
-    // Faz o alimentador começar ligado (como se a última leitura tivesse sido longe)
-    pos_ultima_leitura = esteira_posicao() - mm_para_micropassos(SEP_ESPACO_MM);
-    csv_cabecalho();
-    esteira_girar();
-    estado = SEP_ANDANDO;
-    inicio_rodando_ms = millis();
+    led_iluminacao_ligar(true);
+    ir1_via_tampa_antes = false;  // se já houver tampa na frente do IR1, ela conta
+    // Truque: finge que a última leitura foi "longe", para o alimentador já começar ligado
+    posicao_motor_ultima_leitura = esteira_posicao_atual() - milimetros_para_micropassos(ESPACO_MINIMO_ENTRE_TAMPAS_MM);
+    imprimir_cabecalho_csv();
+    esteira_girar_sem_parar();
+    estado_separacao = SEPARACAO_ESPERANDO_TAMPA;
+    momento_inicio_separacao_ms = millis();
 }
 
 void separacao_parar()
 {
-    if (estado == SEP_PARADA)
+    if (estado_separacao == SEPARACAO_PARADA)
     {
         return;
     }
-    tempo_rodando_ms += millis() - inicio_rodando_ms;
-    estado = SEP_PARADA;
-    esteira_parar_suave();
-    alimentador(false);
-    led_iluminacao(false);
-    for (int k = 0; k < NUM_DESVIADORES; k++)
+    tempo_acumulado_separando_ms += millis() - momento_inicio_separacao_ms;
+    estado_separacao = SEPARACAO_PARADA;
+    esteira_parar_com_rampa();
+    alimentador_ligar(false);
+    led_iluminacao_ligar(false);
+    for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
     {
-        if (desviador_aberto[k])
+        if (desviador_esta_atravessado[destino])
         {
-            desviador(k, false);
+            desviador_posicionar(destino, false);
         }
     }
-    esteira_definir_velocidade(vel_testes_hz);  // a velocidade dos testes volta
-    if (RELATORIO_AUTO_AO_PARAR && contagem_total() > 0)
+    esteira_definir_velocidade(velocidade_dos_testes);  // devolve a velocidade dos testes
+    if (RELATORIO_ENVIAR_AO_PARAR && contagem_total() > 0)
     {
-        email_enviar_relatorio();  // só avisa a tarefa do núcleo 0 (não trava a parada)
+        relatorio_nuvem_enviar_sessao();  // só avisa a tarefa de envio (a parada não espera a internet)
     }
 }
 
-bool separacao_rodando()
+bool separacao_esta_rodando()
 {
-    return estado != SEP_PARADA;
+    return estado_separacao != SEPARACAO_PARADA;
 }
 
-const char* separacao_estado_texto()
+const char* separacao_texto_do_estado()
 {
     if (maquina_em_emergencia())
     {
         return "EMERGENCIA";
     }
-    switch (estado)
+    switch (estado_separacao)
     {
-        case SEP_ANDANDO:
+        case SEPARACAO_ESPERANDO_TAMPA:
             return "esperando tampa";
-        case SEP_INDO_AO_LEITOR:
+        case SEPARACAO_LEVANDO_AO_LEITOR:
             return "levando ao leitor";
-        case SEP_ASSENTANDO:
+        case SEPARACAO_ASSENTANDO:
             return "lendo";
         default:
             return "parada";
@@ -552,180 +603,189 @@ const char* separacao_estado_texto()
 
 int separacao_tampas_na_esteira()
 {
-    return fila_n;
+    return quantidade_na_fila;
 }
 
-const Resultado& ultima_tampa()
+const ResultadoDaTampa& ultima_tampa_lida()
 {
-    return ultima;
+    return ultima_tampa;
 }
 
 bool existe_ultima_tampa()
 {
-    return tem_ultima;
+    return tem_ultima_tampa;
 }
 
-// Uma volta da máquina de estados (chamada em todo loop)
-static void separacao_passo()
+// Um "passo" da máquina de estados. É chamado em todo loop e nunca trava.
+static void separacao_executar_passo()
 {
-    switch (estado)
+    switch (estado_separacao)
     {
-        case SEP_ANDANDO:
+        case SEPARACAO_ESPERANDO_TAMPA:
         {
-            // Alimentador: só solta tampa nova depois que a última andou SEP_ESPACO_MM.
-            // Assim duas tampas nunca ficam na mesma janela de um desviador.
-            const float desde_ultima = micropassos_para_mm(esteira_posicao() - pos_ultima_leitura);
-            alimentador(desde_ultima >= SEP_ESPACO_MM);
+            // Alimentador: só solta tampa nova depois que a última andou o espaço mínimo.
+            // Assim duas tampas nunca ficam juntas na janela de um desviador.
+            const float andou_desde_ultima_mm =
+                micropassos_para_milimetros(esteira_posicao_atual() - posicao_motor_ultima_leitura);
+            alimentador_ligar(andou_desde_ultima_mm >= ESPACO_MINIMO_ENTRE_TAMPAS_MM);
 
-            // Chegada de tampa = IR1 passou de "vazio" para "tampa" (borda)
-            const bool ir1 = ir_presente(1);
-            if (ir1 && !ir1_antes)
+            // Chegada de tampa = o IR1 passou de "vazio" para "tampa" (só na mudança)
+            const bool ir1_ve_tampa_agora = sensor_ir_ve_tampa(1);
+            if (ir1_ve_tampa_agora && !ir1_via_tampa_antes)
             {
-                t_ir1 = millis();
-                alimentador(false);
-                esteira_mover_ate(esteira_posicao() + mm_para_micropassos((float)ajustes.ir_leitor_mm));
-                estado = SEP_INDO_AO_LEITOR;
+                momento_ir1_viu_tampa_ms = millis();
+                alimentador_ligar(false);  // segura as próximas tampas
+                // Anda exatamente a distância do IR1 até o leitor e para lá
+                const int32_t destino_motor =
+                    esteira_posicao_atual() + milimetros_para_micropassos((float)ajustes.distancia_ir1_ate_leitor_mm);
+                esteira_ir_para_posicao(destino_motor);
+                estado_separacao = SEPARACAO_LEVANDO_AO_LEITOR;
             }
-            ir1_antes = ir1;
+            ir1_via_tampa_antes = ir1_ve_tampa_agora;
             break;
         }
-        case SEP_INDO_AO_LEITOR:
-            if (!esteira_em_movimento())
+        case SEPARACAO_LEVANDO_AO_LEITOR:
+            if (!esteira_esta_andando())
             {
-                t_parou = millis();
-                estado = SEP_ASSENTANDO;
+                momento_esteira_parou_ms = millis();  // chegou: começa a contar o tempo de assentar
+                estado_separacao = SEPARACAO_ASSENTANDO;
             }
             break;
-        case SEP_ASSENTANDO:
-            if (millis() - t_parou >= SEP_ASSENTAR_MS)
+        case SEPARACAO_ASSENTANDO:
+            if (millis() - momento_esteira_parou_ms >= TEMPO_TAMPA_ASSENTAR_MS)
             {
                 ler_tampa_no_leitor();
-                ir1_antes = ir_presente(1);  // a mesma tampa ainda na frente do IR1 não conta de novo
-                esteira_girar();
-                estado = SEP_ANDANDO;
+                ir1_via_tampa_antes = sensor_ir_ve_tampa(1);  // a mesma tampa na frente do IR1 não conta de novo
+                esteira_girar_sem_parar();
+                estado_separacao = SEPARACAO_ESPERANDO_TAMPA;
             }
             break;
         default:
             break;
     }
-    atualizar_desviadores();
+    atualizar_desviadores();  // em qualquer estado, cuida dos desviadores
 }
 
 // =====================================================================
 //  6) CONTAGEM E RELATÓRIO
 // =====================================================================
-uint32_t contagem(int destino)
+uint32_t contagem_do_destino(int destino)
 {
-    return (destino >= 0 && destino < NUM_DESTINOS) ? cont[destino] : 0;
+    if (destino < 0 || destino >= QUANTIDADE_DESTINOS)
+    {
+        return 0;
+    }
+    return contagem_por_destino[destino];
 }
 
 uint32_t contagem_total()
 {
     uint32_t total = 0;
-    for (int k = 0; k < NUM_DESTINOS; k++)
+    for (int destino = 0; destino < QUANTIDADE_DESTINOS; destino++)
     {
-        total += cont[k];
+        total += contagem_por_destino[destino];
     }
     return total;
 }
 
-uint32_t separacao_tempo_ms()
+uint32_t tempo_total_separando_ms()
 {
-    return tempo_rodando_ms + (estado != SEP_PARADA ? millis() - inicio_rodando_ms : 0);
+    // Tempo das vezes anteriores + o tempo desta vez (se estiver rodando agora)
+    const uint32_t tempo_desta_vez = separacao_esta_rodando() ? millis() - momento_inicio_separacao_ms : 0;
+    return tempo_acumulado_separando_ms + tempo_desta_vez;
 }
 
-uint32_t ciclo_medio_ms()
+uint32_t tempo_medio_do_ciclo_ms()
 {
     const uint32_t total = contagem_total();
-    return total ? soma_ciclos_ms / total : 0;
+    return total ? soma_dos_tempos_de_ciclo_ms / total : 0;
 }
 
 void contagem_zerar()
 {
-    for (int k = 0; k < NUM_DESTINOS; k++)
+    for (int destino = 0; destino < QUANTIDADE_DESTINOS; destino++)
     {
-        cont[k] = 0;
+        contagem_por_destino[destino] = 0;
     }
-    soma_ciclos_ms = 0;
-    tempo_rodando_ms = 0;
-    inicio_rodando_ms = millis();
-    tem_ultima = false;
-    email_contagem_zerada();
+    soma_dos_tempos_de_ciclo_ms = 0;
+    tempo_acumulado_separando_ms = 0;
+    momento_inicio_separacao_ms = millis();
+    tem_ultima_tampa = false;
+    relatorio_nuvem_contagem_foi_zerada();  // o relatório também recomeça do zero
 }
 
-void relatorio_imprimir()
+void relatorio_imprimir_no_serial()
 {
     const uint32_t total = contagem_total();
     Serial.println("\n=========== RELATORIO ===========");
-    Serial.printf("E-mail do relatorio: %s\n",
-                  rede_email_atual()[0] ? rede_email_atual() : "(nenhum escolhido)");
-    for (int k = 0; k < NUM_DESTINOS; k++)
+    Serial.printf("E-mail do relatorio: %s\n", rede_email_escolhido()[0] ? rede_email_escolhido() : "(nenhum)");
+    for (int destino = 0; destino < QUANTIDADE_DESTINOS; destino++)
     {
-        const float pct = total ? 100.0f * cont[k] / total : 0.0f;
-        Serial.printf("  %-10s %5lu  (%.1f %%)\n", NOMES_DESTINO[k], (unsigned long)cont[k], pct);
+        const float porcentagem = total ? 100.0f * contagem_por_destino[destino] / total : 0.0f;
+        Serial.printf("  %-10s %5lu  (%.1f %%)\n", NOME_DO_DESTINO[destino],
+                      (unsigned long)contagem_por_destino[destino], porcentagem);
     }
-    Serial.printf("  Total      %5lu   | ciclo medio %lu ms\n", (unsigned long)total,
-                  (unsigned long)ciclo_medio_ms());
+    Serial.printf("  Total      %5lu   | ciclo medio %lu ms | tempo separando %lu s\n", (unsigned long)total,
+                  (unsigned long)tempo_medio_do_ciclo_ms(), (unsigned long)(tempo_total_separando_ms() / 1000));
     Serial.println("=================================");
 }
 
 // =====================================================================
 //  7) EMERGÊNCIA, INÍCIO E LOOP
 // =====================================================================
-static bool em_emergencia = false;
+static bool emergencia_acionada = false;
 
 bool maquina_em_emergencia()
 {
-    return em_emergencia;
+    return emergencia_acionada;
 }
 
-// Para TUDO o que se move, sem rampa. Os servos ficam onde estão (mover servo
-// também é movimento).
+// Para TUDO o que se move, sem rampa. Os servos ficam onde estão.
 void maquina_parar_tudo()
 {
-    if (estado != SEP_PARADA)
+    if (estado_separacao != SEPARACAO_PARADA)
     {
-        tempo_rodando_ms += millis() - inicio_rodando_ms;
+        tempo_acumulado_separando_ms += millis() - momento_inicio_separacao_ms;
     }
-    estado = SEP_PARADA;
-    esteira_parar_emergencia();
-    pwm_parar_todos();
-    alimentador_ligado = false;
-    led_iluminacao(false);
-    esteira_definir_velocidade(vel_testes_hz);
+    estado_separacao = SEPARACAO_PARADA;
+    esteira_parar_imediatamente();
+    desligar_todas_saidas_pwm();
+    alimentador_esta_ligado = false;
+    led_iluminacao_ligar(false);
+    esteira_definir_velocidade(velocidade_dos_testes);
 }
 
 void maquina_iniciar()
 {
-    ajustes_carregar();
-    modelos_carregar();
+    ajustes_carregar_da_memoria();
+    modelos_carregar_da_memoria();
     contagem_zerar();
-    for (int k = 0; k < NUM_DESVIADORES; k++)
+    for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
     {
-        desviador_aberto[k] = false;
+        desviador_esta_atravessado[destino] = false;
     }
 }
 
 void maquina_loop()
 {
     // 1) Emergência: dispara na hora e vale para tudo
-    const bool emergencia = emergencia_estavel();
-    if (emergencia && !em_emergencia)
+    const bool emergencia_agora = botao_emergencia_ativo();
+    if (emergencia_agora && !emergencia_acionada)
     {
-        em_emergencia = true;
+        emergencia_acionada = true;
         maquina_parar_tudo();
-        fila_n = 0;  // as tampas na esteira perdem o rastreio: retire-as com a mão
+        quantidade_na_fila = 0;  // perdemos o rastreio das tampas: retire-as com a mão
         Serial.println("\n*** PARADA DE EMERGENCIA: esteira e motores desligados. ***");
     }
-    else if (!emergencia && em_emergencia)
+    else if (!emergencia_agora && emergencia_acionada)
     {
-        em_emergencia = false;
+        emergencia_acionada = false;
         Serial.println("\n*** Emergencia liberada. ***");
     }
 
-    // 2) Ciclo de separação
-    if (!em_emergencia && estado != SEP_PARADA)
+    // 2) Ciclo da separação (só se não estiver em emergência)
+    if (!emergencia_acionada && estado_separacao != SEPARACAO_PARADA)
     {
-        separacao_passo();
+        separacao_executar_passo();
     }
 }

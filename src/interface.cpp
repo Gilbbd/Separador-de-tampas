@@ -1,122 +1,131 @@
 // =====================================================================
-//  interface.cpp - encoder KY-040, display OLED e árvore do menu
-//  Itens: item_acao, item_valor, item_vivo e item_tela (árvore no fim).
+//  interface.cpp - encoder KY-040, display OLED e a árvore do menu
+//    1) encoder (giro por interrupção, botão lido no loop)
+//    2) telas: como desenhar no OLED (ou no Serial, se o OLED faltar)
+//    3) funções chamadas pelos itens do menu
+//    4) a árvore do menu (lá embaixo: é o melhor lugar para começar a ler)
+//    5) início e loop
 // =====================================================================
 #include "projeto.h"
 #include "ui_logica.h"
 #include <Wire.h>
-#include "driver/gpio.h"
-
-#if USAR_OLED
+#include "driver/gpio.h"  // gpio_get_level: leitura rápida de pino (pode ser usada na interrupção)
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#endif
 
 using namespace ui;
 
-typedef char Linhas[][MENU_TEXTO_MAX];  // atalho para "as linhas de uma tela"
+typedef char LinhasDaTela[][MENU_TAMANHO_TEXTO];  // apelido para "as linhas de texto de uma tela"
 
 static Menu menu;
 
 // =====================================================================
-//  1) ENCODER KY-040 (giro por interrupção, botão lido no loop)
+//  1) ENCODER KY-040
 // =====================================================================
-static Quadratura quad;               // decodificador do giro (lib/ui_logica)
-static Botao botao;                   // debounce e clique longo (lib/ui_logica)
-static volatile int16_t cliques = 0;  // cliques de giro ainda não entregues (+ direita, - esquerda)
-static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+static DecodificadorEncoder decodificador_encoder;
+static EstadoBotao botao_do_encoder;
+static volatile int16_t cliques_pendentes = 0;  // cliques de giro ainda não tratados (+ direita, - esquerda)
+// "Trava" para o loop e a interrupção não mexerem em cliques_pendentes ao mesmo tempo
+static portMUX_TYPE trava_cliques = portMUX_INITIALIZER_UNLOCKED;
 
-static inline uint8_t ler_estado_quadratura()
+static inline uint8_t ler_estado_do_encoder()
 {
-    return (uint8_t)((gpio_get_level((gpio_num_t)PIN_ENC_CLK) << 1) | gpio_get_level((gpio_num_t)PIN_ENC_DT));
+    // Junta os dois pinos num número de 2 bits: (CLK << 1) | DT
+    return (uint8_t)((gpio_get_level((gpio_num_t)PINO_ENCODER_CLK) << 1) |
+                     gpio_get_level((gpio_num_t)PINO_ENCODER_DT));
 }
 
-// Interrupção: roda a cada mudança de CLK ou DT. Curta de propósito.
-static void IRAM_ATTR isr_encoder()
+// Interrupção: roda sozinha a cada mudança de CLK ou DT, mesmo no meio do loop.
+// IRAM_ATTR = fica na memória rápida. Tem que ser curta: só conta o clique.
+static void IRAM_ATTR interrupcao_do_encoder()
 {
-    const int8_t c = quad_atualizar(quad, ler_estado_quadratura());
-    if (c != 0)
+    const int8_t clique = encoder_decodificador_atualizar(decodificador_encoder, ler_estado_do_encoder());
+    if (clique != 0)
     {
-        portENTER_CRITICAL_ISR(&mux);
-        int16_t novo = cliques + c;
-        if (novo > 30)
+        portENTER_CRITICAL_ISR(&trava_cliques);
+        int16_t novo_total = cliques_pendentes + clique;
+        // Limite de 30 para não acumular demais se o loop estiver ocupado
+        if (novo_total > 30)
         {
-            novo = 30;  // limite: giro muito rápido com o loop travado
+            novo_total = 30;
         }
-        if (novo < -30)
+        if (novo_total < -30)
         {
-            novo = -30;
+            novo_total = -30;
         }
-        cliques = novo;
-        portEXIT_CRITICAL_ISR(&mux);
+        cliques_pendentes = novo_total;
+        portEXIT_CRITICAL_ISR(&trava_cliques);
     }
 }
 
 static void encoder_iniciar()
 {
-    quad_iniciar(quad, ler_estado_quadratura(), ENC_TRANSICOES_POR_CLIQUE, ENC_INVERTER != 0);
-    botao_iniciar(botao, BTN_DEBOUNCE_MS, BTN_LONGO_MS);
-    cliques = 0;
-    attachInterrupt(digitalPinToInterrupt(PIN_ENC_CLK), isr_encoder, CHANGE);
-    attachInterrupt(digitalPinToInterrupt(PIN_ENC_DT), isr_encoder, CHANGE);
+    encoder_decodificador_iniciar(decodificador_encoder, ler_estado_do_encoder(), ENCODER_TRANSICOES_POR_CLIQUE,
+                                  ENCODER_INVERTER_SENTIDO != 0);
+    botao_iniciar(botao_do_encoder, BOTAO_TEMPO_ANTIRREPIQUE_MS, BOTAO_TEMPO_CLIQUE_LONGO_MS);
+    cliques_pendentes = 0;
+    // Liga a interrupção nos dois pinos, em qualquer mudança (subida ou descida)
+    attachInterrupt(digitalPinToInterrupt(PINO_ENCODER_CLK), interrupcao_do_encoder, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(PINO_ENCODER_DT), interrupcao_do_encoder, CHANGE);
 }
 
-// Devolve o próximo evento (EV_ESQ, EV_DIR, EV_CLIQUE, EV_LONGO) ou EV_NADA
+// Devolve o próximo evento do encoder (um por chamada) ou EVENTO_NADA
 static int encoder_proximo_evento()
 {
-    // 1) Giro: entrega um clique por chamada
-    int16_t c;
-    portENTER_CRITICAL(&mux);
-    c = cliques;
-    if (c > 0)
+    // 1) Giro: entrega um clique de cada vez
+    int16_t cliques;
+    portENTER_CRITICAL(&trava_cliques);
+    cliques = cliques_pendentes;
+    if (cliques > 0)
     {
-        cliques = c - 1;
+        cliques_pendentes = cliques - 1;
     }
-    else if (c < 0)
+    else if (cliques < 0)
     {
-        cliques = c + 1;
+        cliques_pendentes = cliques + 1;
     }
-    portEXIT_CRITICAL(&mux);
-    if (c > 0)
+    portEXIT_CRITICAL(&trava_cliques);
+    if (cliques > 0)
     {
-        return EV_DIR;
+        return EVENTO_DIREITA;
     }
-    if (c < 0)
+    if (cliques < 0)
     {
-        return EV_ESQ;
+        return EVENTO_ESQUERDA;
     }
 
     // 2) Botão
-    const int b = botao_atualizar(botao, encoder_sw_apertado(), millis());
-    if (b == BTN_CLIQUE)
+    const int resultado_botao = botao_atualizar(botao_do_encoder, encoder_botao_apertado(), millis());
+    if (resultado_botao == BOTAO_CLIQUE_CURTO)
     {
-        return EV_CLIQUE;
+        return EVENTO_CLIQUE;
     }
-    if (b == BTN_LONGO)
+    if (resultado_botao == BOTAO_CLIQUE_LONGO)
     {
-        return EV_LONGO;
+        return EVENTO_CLIQUE_LONGO;
     }
-    return EV_NADA;
+    return EVENTO_NADA;
 }
 
 // =====================================================================
 //  2) TELAS
 // =====================================================================
 
-// Menu no Serial Monitor (usado se o OLED não responder)
+// Tela no Serial Monitor (usada se o OLED não responder)
 class TelaSerial : public Tela
 {
 public:
-    void desenhar_item(const char* titulo, int pos, int total, const char* nome, const char* valor,
+    void desenhar_item(const char* titulo, int posicao, int total, const char* nome_item, const char* valor,
                        bool editando, const char* rodape) override
     {
-        Serial.printf("\n[%s %d/%d]  %s%s%s%s   (%s)\n", titulo, pos, total, nome, valor ? " = " : "",
+        Serial.printf("\n[%s %d/%d]  %s%s%s%s   (%s)\n", titulo, posicao, total, nome_item, valor ? " = " : "",
                       valor ? valor : "", editando ? " <- gire" : "", rodape);
     }
-    void desenhar_linhas(const char* titulo, const char* const* linhas, int n, const char* rodape) override
+    void desenhar_linhas(const char* titulo, const char* const* linhas, int quantidade_linhas,
+                         const char* rodape) override
     {
         Serial.printf("\n==== %s ====\n", titulo);
-        for (int i = 0; i < n; i++)
+        for (int i = 0; i < quantidade_linhas; i++)
         {
             Serial.printf("  %s\n", linhas[i]);
         }
@@ -125,139 +134,135 @@ public:
 };
 static TelaSerial tela_serial;
 
-#if USAR_OLED
-// OLED de duas cores: y 0-15 amarelo (título e dica), y 16-63 azul (item em
-// letra grande). Fonte 1 = 6x8 px, fonte 2 = 12x16 px. I2C a 400 kHz só no desenho.
-static Adafruit_SSD1306 oled(OLED_LARGURA, OLED_ALTURA, &Wire, -1, 400000UL, (uint32_t)I2C_CLOCK_HZ);
+// OLED de duas cores: as linhas 0 a 15 são amarelas (título e dica) e as
+// linhas 16 a 63 são azuis (o item, em letra grande).
+// Letra tamanho 1 = 6x8 pixels; tamanho 2 = 12x16 pixels.
+// O I2C sobe para 400 kHz só durante o desenho e volta para 100 kHz depois.
+static Adafruit_SSD1306 display_oled(LARGURA_OLED_PIXELS, ALTURA_OLED_PIXELS, &Wire, -1, 400000UL,
+                                     (uint32_t)FREQUENCIA_I2C_HZ);
 
-static const int OLED_Y_AZUL = 16;       // primeira linha de pixel azul
-static const int OLED_ALTURA_AZUL = 48;  // 64 - 16
-static const int LETRAS_GRANDES = 10;    // 120 px / 12 px por letra
+static const int OLED_PRIMEIRA_LINHA_AZUL = 16;
+static const int OLED_ALTURA_PARTE_AZUL = 48;     // 64 - 16
+static const int OLED_LETRAS_GRANDES_POR_LINHA = 10;  // 120 px / 12 px por letra
 
-// Escreve um texto centralizado na horizontal. 'negativo' = texto escuro numa caixa clara.
-static void texto_centralizado(const char* t, int y, int tamanho, bool negativo)
+// Escreve um texto centralizado. 'invertido' = letra escura num fundo claro (destaque).
+static void escrever_centralizado(const char* texto, int y, int tamanho_letra, bool invertido)
 {
-    const int largura = (int)strlen(t) * 6 * tamanho;
-    int x = (OLED_LARGURA - largura) / 2;
+    const int largura_texto = (int)strlen(texto) * 6 * tamanho_letra;
+    int x = (LARGURA_OLED_PIXELS - largura_texto) / 2;
     if (x < 0)
     {
         x = 0;
     }
-    oled.setTextSize(tamanho);
-    if (negativo)
+    display_oled.setTextSize(tamanho_letra);
+    if (invertido)
     {
-        oled.fillRect(x - 3, y - 1, largura + 4, 8 * tamanho, SSD1306_WHITE);
-        oled.setTextColor(SSD1306_BLACK);
+        display_oled.fillRect(x - 3, y - 1, largura_texto + 4, 8 * tamanho_letra, SSD1306_WHITE);
+        display_oled.setTextColor(SSD1306_BLACK);
     }
     else
     {
-        oled.setTextColor(SSD1306_WHITE);
+        display_oled.setTextColor(SSD1306_WHITE);
     }
-    oled.setCursor(x, y);
-    oled.print(t);
-    oled.setTextColor(SSD1306_WHITE);
+    display_oled.setCursor(x, y);
+    display_oled.print(texto);
+    display_oled.setTextColor(SSD1306_WHITE);
 }
 
-// Faixa amarela: título em cima (e "pos/total" à direita, se houver) e a dica embaixo
-static void desenhar_faixa_amarela(const char* titulo, int pos, int total, const char* rodape)
+// Faixa amarela: título em cima (e "posição/total" à direita) e a dica embaixo
+static void desenhar_faixa_amarela(const char* titulo, int posicao, int total, const char* rodape)
 {
-    char numero[24] = "";
+    char texto_posicao[24] = "";
     if (total > 0)
     {
-        snprintf(numero, sizeof(numero), "%d/%d", pos, total);
+        snprintf(texto_posicao, sizeof(texto_posicao), "%d/%d", posicao, total);
     }
-    const int cabe = 21 - (int)strlen(numero) - 1;  // letras do título que sobram
-    oled.setTextSize(1);
-    oled.setTextColor(SSD1306_WHITE);
-    oled.setCursor(0, 0);
-    oled.printf("%.*s", cabe, titulo);
-    if (numero[0] != '\0')
+    const int letras_que_cabem_no_titulo = 21 - (int)strlen(texto_posicao) - 1;
+    display_oled.setTextSize(1);
+    display_oled.setTextColor(SSD1306_WHITE);
+    display_oled.setCursor(0, 0);
+    display_oled.printf("%.*s", letras_que_cabem_no_titulo, titulo);  // corta o título se for grande
+    if (texto_posicao[0] != '\0')
     {
-        oled.setCursor(OLED_LARGURA - 6 * (int)strlen(numero), 0);
-        oled.print(numero);
+        display_oled.setCursor(LARGURA_OLED_PIXELS - 6 * (int)strlen(texto_posicao), 0);
+        display_oled.print(texto_posicao);
     }
-    texto_centralizado(rodape, 8, 1, false);
+    escrever_centralizado(rodape, 8, 1, false);
 }
 
 class TelaOled : public Tela
 {
 public:
     // Carrossel: um item por vez, em letra grande
-    void desenhar_item(const char* titulo, int pos, int total, const char* nome, const char* valor,
+    void desenhar_item(const char* titulo, int posicao, int total, const char* nome_item, const char* valor,
                        bool editando, const char* rodape) override
     {
-        oled.clearDisplay();
-        oled.setTextWrap(false);
-        desenhar_faixa_amarela(titulo, pos, total, rodape);
+        display_oled.clearDisplay();
+        display_oled.setTextWrap(false);
+        desenhar_faixa_amarela(titulo, posicao, total, rodape);
 
         // Até 3 linhas grandes: o nome (quebrado por palavras) e, se houver, o valor na última
-        char l[3][MENU_TEXTO_MAX];
-        int n = quebrar_texto(nome, LETRAS_GRANDES, l, valor ? 2 : 3);
+        char linhas[3][MENU_TAMANHO_TEXTO];
+        int quantidade =
+            quebrar_texto_em_linhas(nome_item, OLED_LETRAS_GRANDES_POR_LINHA, linhas, valor ? 2 : 3);
         if (valor != nullptr)
         {
-            snprintf(l[n], MENU_TEXTO_MAX, "%s", valor);
-            n++;
+            snprintf(linhas[quantidade], MENU_TAMANHO_TEXTO, "%s", valor);
+            quantidade++;
         }
-        // Centraliza o bloco de linhas na faixa azul
-        const int y0 = OLED_Y_AZUL + (OLED_ALTURA_AZUL - 16 * n) / 2;
-        for (int i = 0; i < n; i++)
+        // Centraliza o bloco de linhas na parte azul
+        const int y_inicial = OLED_PRIMEIRA_LINHA_AZUL + (OLED_ALTURA_PARTE_AZUL - 16 * quantidade) / 2;
+        for (int i = 0; i < quantidade; i++)
         {
-            const bool e_o_valor = (valor != nullptr && i == n - 1);
-            texto_centralizado(l[i], y0 + 16 * i, 2, e_o_valor && editando);  // editando: valor em negativo
+            const bool e_a_linha_do_valor = (valor != nullptr && i == quantidade - 1);
+            escrever_centralizado(linhas[i], y_inicial + 16 * i, 2, e_a_linha_do_valor && editando);
         }
 
-        // Setas nos lados: girando, aparece o item vizinho
+        // Setinhas nos lados: indicam que girando aparece outro item
         if (total > 1 && !editando)
         {
-            oled.fillTriangle(0, 40, 3, 36, 3, 44, SSD1306_WHITE);
-            oled.fillTriangle(127, 40, 124, 36, 124, 44, SSD1306_WHITE);
+            display_oled.fillTriangle(0, 40, 3, 36, 3, 44, SSD1306_WHITE);
+            display_oled.fillTriangle(127, 40, 124, 36, 124, 44, SSD1306_WHITE);
         }
-        oled.display();
-#if UI_ESPELHO_SERIAL
-        tela_serial.desenhar_item(titulo, pos, total, nome, valor, editando, rodape);
-#endif
+        display_oled.display();  // manda o desenho para o display
     }
 
-    // Tela viva: até 5 linhas pequenas na faixa azul (y = 17, 26, 35, 44, 53).
-    // Se forem poucas e curtas (até 3 linhas de até 10 letras), usa letra grande.
-    void desenhar_linhas(const char* titulo, const char* const* linhas, int n, const char* rodape) override
+    // Tela de texto: até 5 linhas pequenas (ou letra grande, se forem poucas e curtas)
+    void desenhar_linhas(const char* titulo, const char* const* linhas, int quantidade_linhas,
+                         const char* rodape) override
     {
-        oled.clearDisplay();
-        oled.setTextWrap(false);
+        display_oled.clearDisplay();
+        display_oled.setTextWrap(false);
         desenhar_faixa_amarela(titulo, 0, 0, rodape);
-        bool grande = (n > 0 && n <= 3);
-        for (int i = 0; i < n; i++)
+        bool usar_letra_grande = (quantidade_linhas > 0 && quantidade_linhas <= 3);
+        for (int i = 0; i < quantidade_linhas; i++)
         {
-            if ((int)strlen(linhas[i]) > LETRAS_GRANDES)
+            if ((int)strlen(linhas[i]) > OLED_LETRAS_GRANDES_POR_LINHA)
             {
-                grande = false;
+                usar_letra_grande = false;  // alguma linha não cabe em letra grande
             }
         }
-        if (grande)
+        if (usar_letra_grande)
         {
-            const int y0 = OLED_Y_AZUL + (OLED_ALTURA_AZUL - 16 * n) / 2;
-            for (int i = 0; i < n; i++)
+            const int y_inicial = OLED_PRIMEIRA_LINHA_AZUL + (OLED_ALTURA_PARTE_AZUL - 16 * quantidade_linhas) / 2;
+            for (int i = 0; i < quantidade_linhas; i++)
             {
-                texto_centralizado(linhas[i], y0 + 16 * i, 2, false);
+                escrever_centralizado(linhas[i], y_inicial + 16 * i, 2, false);
             }
         }
         else
         {
-            oled.setTextSize(1);
-            for (int i = 0; i < n; i++)
+            display_oled.setTextSize(1);
+            for (int i = 0; i < quantidade_linhas; i++)
             {
-                oled.setCursor(0, OLED_Y_AZUL + 1 + 9 * i);
-                oled.print(linhas[i]);
+                display_oled.setCursor(0, OLED_PRIMEIRA_LINHA_AZUL + 1 + 9 * i);  // uma linha a cada 9 pixels
+                display_oled.print(linhas[i]);
             }
         }
-        oled.display();
-#if UI_ESPELHO_SERIAL
-        tela_serial.desenhar_linhas(titulo, linhas, n, rodape);
-#endif
+        display_oled.display();
     }
 };
 static TelaOled tela_oled;
-#endif
 
 // =====================================================================
 //  3) FUNÇÕES DO MENU
@@ -268,12 +273,12 @@ static bool livre_para_testar()
 {
     if (maquina_em_emergencia())
     {
-        menu.aviso("Emergencia ativa!");
+        menu.mostrar_aviso("Emergencia ativa!");
         return false;
     }
-    if (separacao_rodando())
+    if (separacao_esta_rodando())
     {
-        menu.aviso("Pare a separacao");
+        menu.mostrar_aviso("Pare a separacao");
         return false;
     }
     return true;
@@ -282,745 +287,810 @@ static bool livre_para_testar()
 // ---------------------------------------------------------------------
 //  3.1) SEPARAR
 // ---------------------------------------------------------------------
-static int cores_calibradas()
+static int quantidade_cores_calibradas()
 {
-    int n = 0;
-    for (int c = 0; c < NUM_CORES; c++)
+    int quantidade = 0;
+    for (int cor = 0; cor < QUANTIDADE_CORES; cor++)
     {
-        n += cor_calibrada(c) ? 1 : 0;
+        if (cor_esta_calibrada(cor))
+        {
+            quantidade++;
+        }
     }
-    return n;
+    return quantidade;
 }
 
-static void acao_iniciar()
+static void acao_iniciar_separacao()
 {
     if (maquina_em_emergencia())
     {
-        menu.aviso("Emergencia ativa!");
+        menu.mostrar_aviso("Emergencia ativa!");
         return;
     }
-    const int repetido = servo_repetido();
-    if (repetido >= 0)
+    const int destino_repetido = destino_com_servo_repetido();
+    if (destino_repetido >= 0)
     {
-        char texto[MENU_TEXTO_MAX];
-        snprintf(texto, sizeof(texto), "Servo igual: %s", NOMES_DESTINO[repetido]);
-        menu.aviso(texto, 4000);
+        char texto[MENU_TAMANHO_TEXTO];
+        snprintf(texto, sizeof(texto), "Servo igual: %s", NOME_DO_DESTINO[destino_repetido]);
+        menu.mostrar_aviso(texto, 4000);
         return;
     }
     separacao_iniciar();
-    menu.aviso(cores_calibradas() ? "Separando..." : "Separando SEM cores");
+    menu.mostrar_aviso(quantidade_cores_calibradas() ? "Separando..." : "Separando SEM cores");
 }
 
-static void acao_parar()
+static void acao_parar_separacao()
 {
     separacao_parar();
-    menu.aviso("Parando...");
+    menu.mostrar_aviso("Parando...");
 }
 
-static int tela_painel(int, Linhas l, int)
+static int tela_painel_ao_vivo(int, LinhasDaTela linhas, int)
 {
-    snprintf(l[0], MENU_TEXTO_MAX, "%s", separacao_estado_texto());
-    snprintf(l[1], MENU_TEXTO_MAX, "Na esteira: %d", separacao_tampas_na_esteira());
-    snprintf(l[2], MENU_TEXTO_MAX, "Ultima: %s",
-             existe_ultima_tampa() ? NOMES_DESTINO[ultima_tampa().destino] : "-");
-    snprintf(l[3], MENU_TEXTO_MAX, "Total: %lu", (unsigned long)contagem_total());
-    snprintf(l[4], MENU_TEXTO_MAX, "%ldmm/s vib %ld%%", (long)ajustes.vel_mm_s, (long)ajustes.vib_pct);
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "%s", separacao_texto_do_estado());
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Na esteira: %d", separacao_tampas_na_esteira());
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Ultima: %s",
+             existe_ultima_tampa() ? NOME_DO_DESTINO[ultima_tampa_lida().destino] : "-");
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Total: %lu", (unsigned long)contagem_total());
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "%ldmm/s vib %ld%%", (long)ajustes.velocidade_esteira_mm_s,
+             (long)ajustes.potencia_vibracao_percentual);
     return 5;
 }
 
 // ---------------------------------------------------------------------
 //  3.2) RESULTADOS
 // ---------------------------------------------------------------------
-static_assert(NUM_DESTINOS == 8, "A tela de contagem mostra 8 destinos: ajuste tela_contagem()");
+static_assert(QUANTIDADE_DESTINOS == 8, "A tela de contagem mostra 8 destinos: ajuste tela_contagem()");
 
-static int tela_contagem(int, Linhas l, int)
+static int tela_contagem(int, LinhasDaTela linhas, int)
 {
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Total %lu ciclo %lums", (unsigned long)contagem_total(),
+             (unsigned long)tempo_medio_do_ciclo_ms());
     // Duas colunas por linha: "Nome(5 letras) contagem | Nome contagem"
-    snprintf(l[0], MENU_TEXTO_MAX, "Total %lu ciclo %lums", (unsigned long)contagem_total(),
-             (unsigned long)ciclo_medio_ms());
-    const int ordem[8] = {DEST_METAL, DEST_INDEFINIDA, 1, 2, 3, 4, 5, 6};
-    for (int i = 0; i < 4; i++)
+    const int ordem_dos_destinos[8] = {DESTINO_METAL, DESTINO_INDEFINIDA, 1, 2, 3, 4, 5, 6};
+    for (int linha = 0; linha < 4; linha++)
     {
-        const int a = ordem[2 * i];
-        const int b = ordem[2 * i + 1];
-        snprintf(l[1 + i], MENU_TEXTO_MAX, "%-5.5s%3lu | %-5.5s%3lu", NOMES_DESTINO[a],
-                 (unsigned long)contagem(a), NOMES_DESTINO[b], (unsigned long)contagem(b));
+        const int destino_esquerda = ordem_dos_destinos[2 * linha];
+        const int destino_direita = ordem_dos_destinos[2 * linha + 1];
+        snprintf(linhas[1 + linha], MENU_TAMANHO_TEXTO, "%-5.5s%3lu | %-5.5s%3lu", NOME_DO_DESTINO[destino_esquerda],
+                 (unsigned long)contagem_do_destino(destino_esquerda), NOME_DO_DESTINO[destino_direita],
+                 (unsigned long)contagem_do_destino(destino_direita));
     }
     return 5;
 }
 
-// Mostra um Resultado em 5 linhas (usado pela "Ultima tampa" e pelo "Testar leitura")
-static int mostrar_resultado(const Resultado& r, Linhas l)
+// Mostra o resultado de uma tampa em 5 linhas (usado em "Ultima tampa" e "Testar leitura")
+static int mostrar_resultado(const ResultadoDaTampa& resultado, LinhasDaTela linhas)
 {
-    if (!r.leitura_ok)
+    if (!resultado.leitura_ok)
     {
-        snprintf(l[0], MENU_TEXTO_MAX, "Falha na leitura");
-        snprintf(l[1], MENU_TEXTO_MAX, "do AS7341");
-        snprintf(l[2], MENU_TEXTO_MAX, "Metal: %s", r.metal ? "SIM" : "nao");
+        snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Falha na leitura");
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "do sensor de cor");
+        snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Metal: %s", resultado.tem_metal ? "SIM" : "nao");
         return 3;
     }
-    snprintf(l[0], MENU_TEXTO_MAX, "-> %s", NOMES_DESTINO[r.destino]);
-    if (r.decisao.melhor >= 0)
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "-> %s", NOME_DO_DESTINO[resultado.destino]);
+    if (resultado.decisao.cor_mais_parecida >= 0)
     {
-        snprintf(l[1], MENU_TEXTO_MAX, "Perto: %s", NOMES_DESTINO[DESTINO_DA_COR(r.decisao.melhor)]);
-        if (r.decisao.d_segunda < 1e29f)
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Perto: %s",
+                 NOME_DO_DESTINO[DESTINO_DA_COR(resultado.decisao.cor_mais_parecida)]);
+        if (resultado.decisao.segunda_distancia < 1e29f)
         {
-            snprintf(l[2], MENU_TEXTO_MAX, "D=%.1f 2a=%.1f", r.decisao.d_min, r.decisao.d_segunda);
+            snprintf(linhas[2], MENU_TAMANHO_TEXTO, "D=%.1f 2a=%.1f", resultado.decisao.menor_distancia,
+                     resultado.decisao.segunda_distancia);
         }
         else
         {
-            snprintf(l[2], MENU_TEXTO_MAX, "D=%.1f T=%.1f", r.decisao.d_min, ajustes.limiar_t_x10 / 10.0f);
+            snprintf(linhas[2], MENU_TAMANHO_TEXTO, "D=%.1f T=%.1f", resultado.decisao.menor_distancia,
+                     ajustes.limiar_cor_T_vezes_10 / 10.0f);
         }
     }
     else
     {
-        snprintf(l[1], MENU_TEXTO_MAX, "Nenhuma cor");
-        snprintf(l[2], MENU_TEXTO_MAX, "calibrada");
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Nenhuma cor");
+        snprintf(linhas[2], MENU_TAMANHO_TEXTO, "calibrada");
     }
-    snprintf(l[3], MENU_TEXTO_MAX, "Metal:%s B=%.0f%s", r.metal ? "SIM" : "nao", r.medida.B,
-             r.medida.saturada ? " SAT" : "");
-    snprintf(l[4], MENU_TEXTO_MAX, "%s", motivo_texto(r.decisao.motivo));
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Metal:%s B=%.0f%s", resultado.tem_metal ? "SIM" : "nao",
+             resultado.medida.brilho_total, resultado.medida.saturou ? " SAT" : "");
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "%s", texto_do_motivo(resultado.decisao.motivo));
     return 5;
 }
 
-static int tela_ultima(int, Linhas l, int)
+static int tela_ultima_tampa(int, LinhasDaTela linhas, int)
 {
     if (!existe_ultima_tampa())
     {
-        snprintf(l[0], MENU_TEXTO_MAX, "Nenhuma tampa ainda");
+        snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Nenhuma tampa ainda");
         return 1;
     }
-    return mostrar_resultado(ultima_tampa(), l);
+    return mostrar_resultado(ultima_tampa_lida(), linhas);
 }
 
-static void acao_zerar()
+static void acao_zerar_contagem()
 {
     contagem_zerar();
-    menu.aviso("Contagem zerada");
+    menu.mostrar_aviso("Contagem zerada");
 }
 
-static void acao_relatorio_serial()
+static void acao_relatorio_no_serial()
 {
-    relatorio_imprimir();
-    menu.aviso("Enviado ao Serial");
+    relatorio_imprimir_no_serial();
+    menu.mostrar_aviso("Enviado ao Serial");
 }
 
 // ---------------------------------------------------------------------
 //  3.3) CALIBRAR CORES
 // ---------------------------------------------------------------------
-static char cal_msg[MENU_TEXTO_MAX];
+static char mensagem_calibracao[MENU_TAMANHO_TEXTO];
 
-// Tela de calibração de UMA cor: cada clique mede uma tampa.
-static int tela_calibrar_cor(int cor, int ev, Linhas l)
+// Tela de calibração de UMA cor: cada clique mede uma tampa
+static int tela_calibrar_uma_cor(int numero_cor, int evento, LinhasDaTela linhas)
 {
-    if (ev == EV_ENTRAR)
+    if (evento == EVENTO_ENTRAR)
     {
         separacao_parar();  // calibra com a esteira parada
-        calibracao_comecar(cor);
-        led_iluminacao(true);
-        snprintf(cal_msg, sizeof(cal_msg), "Ponha a tampa");
+        calibracao_comecar(numero_cor);
+        led_iluminacao_ligar(true);
+        snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "Ponha a tampa");
     }
-    else if (ev == EV_CLIQUE)
+    else if (evento == EVENTO_CLIQUE)
     {
-        calibracao_medir(cal_msg, sizeof(cal_msg));
+        calibracao_medir_uma_amostra(mensagem_calibracao, sizeof(mensagem_calibracao));
     }
-    else if (ev == EV_SAIR)
+    else if (evento == EVENTO_SAIR)
     {
-        led_iluminacao(false);
+        led_iluminacao_ligar(false);
     }
-    const char* nome = NOMES_DESTINO[DESTINO_DA_COR(cor)];
-    snprintf(l[0], MENU_TEXTO_MAX, "%s: %s", nome, cor_calibrada(cor) ? "calibrada" : "sem calib.");
-    snprintf(l[1], MENU_TEXTO_MAX, "Amostra %d de %d", calibracao_amostras(), CAL_AMOSTRAS);
-    snprintf(l[2], MENU_TEXTO_MAX, "%s", cal_msg);
-    snprintf(l[3], MENU_TEXTO_MAX, "Troque/gire a tampa");
-    snprintf(l[4], MENU_TEXTO_MAX, "e clique para medir");
+    const char* nome_cor = NOME_DO_DESTINO[DESTINO_DA_COR(numero_cor)];
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "%s: %s", nome_cor, cor_esta_calibrada(numero_cor) ? "calibrada" : "sem calib.");
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Amostra %d de %d", calibracao_amostras_ja_medidas(),
+             AMOSTRAS_PARA_CALIBRAR_COR);
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "%s", mensagem_calibracao);
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Troque/gire a tampa");
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "e clique para medir");
     return 5;
 }
 
-// Uma função por cor (o menu precisa de um ponteiro de função sem parâmetro extra).
-// template<int C> gera automaticamente tela_cal<0>, tela_cal<1>, ...
-template <int C> static int tela_cal(int ev, Linhas l, int)
+// O menu precisa de uma função SEM o número da cor. O "template" cria
+// automaticamente uma cópia da função para cada cor: tela_calibrar_cor<0>, <1>...
+template <int NUMERO_COR> static int tela_calibrar_cor(int evento, LinhasDaTela linhas, int)
 {
-    return tela_calibrar_cor(C, ev, l);
+    return tela_calibrar_uma_cor(NUMERO_COR, evento, linhas);
 }
 
 // Testar leitura: mede a tampa sob o sensor e mostra a decisão (não mexe na esteira)
-static Resultado teste_r;
-static bool teste_tem = false;
+static ResultadoDaTampa resultado_do_teste;
+static bool tem_resultado_do_teste = false;
 
-static int tela_testar(int ev, Linhas l, int)
+static int tela_testar_leitura(int evento, LinhasDaTela linhas, int)
 {
-    if (ev == EV_ENTRAR)
+    if (evento == EVENTO_ENTRAR)
     {
         separacao_parar();
-        teste_tem = false;
+        tem_resultado_do_teste = false;
     }
-    else if (ev == EV_CLIQUE)
+    else if (evento == EVENTO_CLIQUE)
     {
-        classificar_tampa(teste_r);
-        teste_tem = true;
+        classificar_tampa_sob_sensor(resultado_do_teste);
+        tem_resultado_do_teste = true;
     }
-    if (!teste_tem)
+    if (!tem_resultado_do_teste)
     {
-        snprintf(l[0], MENU_TEXTO_MAX, "Ponha uma tampa sob");
-        snprintf(l[1], MENU_TEXTO_MAX, "o sensor e clique.");
-        snprintf(l[2], MENU_TEXTO_MAX, "Cores calibradas: %d", cores_calibradas());
+        snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Ponha uma tampa sob");
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "o sensor e clique.");
+        snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Cores calibradas: %d", quantidade_cores_calibradas());
         return 3;
     }
-    return mostrar_resultado(teste_r, l);
+    return mostrar_resultado(resultado_do_teste, linhas);
 }
 
-static int tela_situacao(int, Linhas l, int)
+static int tela_situacao_das_cores(int, LinhasDaTela linhas, int)
 {
     // Duas cores por linha: "Branca  ok Azul    --"
-    for (int i = 0; i < 3; i++)
+    for (int linha = 0; linha < 3; linha++)
     {
-        const int a = 2 * i;
-        const int b = 2 * i + 1;
-        snprintf(l[i], MENU_TEXTO_MAX, "%-8.8s%2s %-8.8s%2s", NOMES_DESTINO[DESTINO_DA_COR(a)],
-                 cor_calibrada(a) ? "ok" : "--", NOMES_DESTINO[DESTINO_DA_COR(b)],
-                 cor_calibrada(b) ? "ok" : "--");
+        const int cor_a = 2 * linha;
+        const int cor_b = 2 * linha + 1;
+        snprintf(linhas[linha], MENU_TAMANHO_TEXTO, "%-8.8s%2s %-8.8s%2s", NOME_DO_DESTINO[DESTINO_DA_COR(cor_a)],
+                 cor_esta_calibrada(cor_a) ? "ok" : "--", NOME_DO_DESTINO[DESTINO_DA_COR(cor_b)],
+                 cor_esta_calibrada(cor_b) ? "ok" : "--");
     }
-    snprintf(l[3], MENU_TEXTO_MAX, "Calibradas: %d de %d", cores_calibradas(), NUM_CORES);
-    snprintf(l[4], MENU_TEXTO_MAX, "Limiar T = %.1f", ajustes.limiar_t_x10 / 10.0f);
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Calibradas: %d de %d", quantidade_cores_calibradas(), QUANTIDADE_CORES);
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "Limiar T = %.1f", ajustes.limiar_cor_T_vezes_10 / 10.0f);
     return 5;
 }
 
-// Apagar a calibração de uma cor: gire escolhe, clique duas vezes apaga
-static int apagar_sel = 0;
-static bool apagar_confirmar = false;
+// Apagar a calibração de uma cor: girar escolhe, dois cliques apagam
+static int cor_para_apagar = 0;
+static bool esperando_confirmar_apagar = false;
 
-static int tela_apagar(int ev, Linhas l, int)
+static int tela_apagar_cor(int evento, LinhasDaTela linhas, int)
 {
-    if (ev == EV_ENTRAR)
+    if (evento == EVENTO_ENTRAR)
     {
-        apagar_sel = 0;
-        apagar_confirmar = false;
-        snprintf(cal_msg, sizeof(cal_msg), "clique 2x: apaga");
+        cor_para_apagar = 0;
+        esperando_confirmar_apagar = false;
+        snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "clique 2x: apaga");
     }
-    else if (ev == EV_DIR || ev == EV_ESQ)
+    else if (evento == EVENTO_DIREITA || evento == EVENTO_ESQUERDA)
     {
-        apagar_sel = (apagar_sel + (ev == EV_DIR ? 1 : NUM_CORES - 1)) % NUM_CORES;
-        apagar_confirmar = false;
-        snprintf(cal_msg, sizeof(cal_msg), "clique 2x: apaga");
+        // Girar troca a cor (dá a volta: depois da última vem a primeira)
+        const int passo = (evento == EVENTO_DIREITA) ? 1 : QUANTIDADE_CORES - 1;
+        cor_para_apagar = (cor_para_apagar + passo) % QUANTIDADE_CORES;
+        esperando_confirmar_apagar = false;
+        snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "clique 2x: apaga");
     }
-    else if (ev == EV_CLIQUE)
+    else if (evento == EVENTO_CLIQUE)
     {
-        if (!apagar_confirmar)
+        if (!esperando_confirmar_apagar)
         {
-            apagar_confirmar = true;
-            snprintf(cal_msg, sizeof(cal_msg), "Clique de novo!");
+            esperando_confirmar_apagar = true;  // 1º clique: pede confirmação
+            snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "Clique de novo!");
         }
         else
         {
-            calibracao_apagar(apagar_sel);
-            apagar_confirmar = false;
-            snprintf(cal_msg, sizeof(cal_msg), "Apagada.");
+            calibracao_apagar_cor(cor_para_apagar);  // 2º clique: apaga
+            esperando_confirmar_apagar = false;
+            snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "Apagada.");
         }
     }
-    snprintf(l[0], MENU_TEXTO_MAX, "Gire para escolher:");
-    snprintf(l[1], MENU_TEXTO_MAX, "> %s (%s)", NOMES_DESTINO[DESTINO_DA_COR(apagar_sel)],
-             cor_calibrada(apagar_sel) ? "ok" : "--");
-    snprintf(l[2], MENU_TEXTO_MAX, "%s", cal_msg);
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Gire para escolher:");
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "> %s (%s)", NOME_DO_DESTINO[DESTINO_DA_COR(cor_para_apagar)],
+             cor_esta_calibrada(cor_para_apagar) ? "ok" : "--");
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "%s", mensagem_calibracao);
     return 3;
 }
 
 // ---------------------------------------------------------------------
-//  3.4) AJUSTES (ficam na RAM; "Salvar ajustes" grava na memória)
+//  3.4) AJUSTES
+//  Cada número do menu precisa de uma função que LÊ e outra que ESCREVE.
+//  Os valores ficam na RAM; o item "Salvar ajustes" grava na memória.
 // ---------------------------------------------------------------------
-static int32_t ler_t()
-{
-    return ajustes.limiar_t_x10;
-}
-static void esc_t(int32_t v)
-{
-    ajustes.limiar_t_x10 = v;
-}
-static int32_t ler_vel()
-{
-    return ajustes.vel_mm_s;
-}
-static void esc_vel(int32_t v)
-{
-    ajustes.vel_mm_s = v;
-}
-static int32_t ler_vib()
-{
-    return ajustes.vib_pct;
-}
-static void esc_vib(int32_t v)
-{
-    ajustes.vib_pct = v;
-}
-static int32_t ler_ir_leitor()
-{
-    return ajustes.ir_leitor_mm;
-}
-static void esc_ir_leitor(int32_t v)
-{
-    ajustes.ir_leitor_mm = v;
-}
-static int32_t ler_fim()
-{
-    return ajustes.fim_mm;
-}
-static void esc_fim(int32_t v)
-{
-    ajustes.fim_mm = v;
-}
+static int32_t ler_limiar_T()            { return ajustes.limiar_cor_T_vezes_10; }
+static void escrever_limiar_T(int32_t v) { ajustes.limiar_cor_T_vezes_10 = v; }
+static int32_t ler_velocidade()            { return ajustes.velocidade_esteira_mm_s; }
+static void escrever_velocidade(int32_t v) { ajustes.velocidade_esteira_mm_s = v; }
+static int32_t ler_vibracao()              { return ajustes.potencia_vibracao_percentual; }
+static void escrever_vibracao(int32_t v)   { ajustes.potencia_vibracao_percentual = v; }
+static int32_t ler_ir1_ate_leitor()            { return ajustes.distancia_ir1_ate_leitor_mm; }
+static void escrever_ir1_ate_leitor(int32_t v) { ajustes.distancia_ir1_ate_leitor_mm = v; }
+static int32_t ler_leitor_ate_fim()            { return ajustes.distancia_leitor_ate_fim_mm; }
+static void escrever_leitor_ate_fim(int32_t v) { ajustes.distancia_leitor_ate_fim_mm = v; }
 
-// Funções de cada desviador K (geradas por template, uma cópia para cada K).
-// K = destino (0 = Metal, 1..6 = cores). O servo do destino K está no canal
-// ajustes.servo_canal[K] do PCA9685, que também se escolhe aqui.
-// Ao mudar o pulso, o servo já vai para a posição: dá para ajustar olhando.
-static void mostrar_servo(int k, int32_t us)
+// Desviador de cada destino (DESTINO = 0 metal, 1..6 cores). O template cria uma
+// cópia destas funções para cada destino. Ao mudar um pulso, o servo já vai
+// para a posição: dá para ajustar olhando o desviador.
+static void mover_servo_do_destino(int destino, int32_t pulso_us)
 {
-    if (!maquina_em_emergencia() && servos_prontos())
+    if (!maquina_em_emergencia() && servos_estao_prontos())
     {
-        servo_escrever_us((uint8_t)ajustes.servo_canal[k], (uint16_t)us);
+        servo_mover_para_pulso((uint8_t)ajustes.canal_servo_do_destino[destino], (uint16_t)pulso_us);
     }
 }
-template <int K> static int32_t ler_canal()
+template <int DESTINO> static int32_t ler_canal_servo()            { return ajustes.canal_servo_do_destino[DESTINO]; }
+template <int DESTINO> static void escrever_canal_servo(int32_t v) { ajustes.canal_servo_do_destino[DESTINO] = v; }
+template <int DESTINO> static int32_t ler_distancia_desviador()    { return ajustes.distancia_leitor_ate_desviador_mm[DESTINO]; }
+template <int DESTINO> static void escrever_distancia_desviador(int32_t v)
 {
-    return ajustes.servo_canal[K];
+    ajustes.distancia_leitor_ate_desviador_mm[DESTINO] = v;
 }
-template <int K> static void esc_canal(int32_t v)
+template <int DESTINO> static int32_t ler_pulso_repouso() { return ajustes.pulso_servo_repouso_us[DESTINO]; }
+template <int DESTINO> static void escrever_pulso_repouso(int32_t v)
 {
-    ajustes.servo_canal[K] = v;
+    ajustes.pulso_servo_repouso_us[DESTINO] = v;
+    mover_servo_do_destino(DESTINO, v);
 }
-template <int K> static int32_t ler_dist()
+template <int DESTINO> static int32_t ler_pulso_desvio() { return ajustes.pulso_servo_desvio_us[DESTINO]; }
+template <int DESTINO> static void escrever_pulso_desvio(int32_t v)
 {
-    return ajustes.dist_mm[K];
+    ajustes.pulso_servo_desvio_us[DESTINO] = v;
+    mover_servo_do_destino(DESTINO, v);
 }
-template <int K> static void esc_dist(int32_t v)
+template <int DESTINO> static void acao_testar_desviador()
 {
-    ajustes.dist_mm[K] = v;
-}
-template <int K> static int32_t ler_repouso()
-{
-    return ajustes.us_repouso[K];
-}
-template <int K> static void esc_repouso(int32_t v)
-{
-    ajustes.us_repouso[K] = v;
-    mostrar_servo(K, v);
-}
-template <int K> static int32_t ler_desvio()
-{
-    return ajustes.us_desvio[K];
-}
-template <int K> static void esc_desvio(int32_t v)
-{
-    ajustes.us_desvio[K] = v;
-    mostrar_servo(K, v);
-}
-template <int K> static void acao_testar_desviador()
-{
-    if (!livre_para_testar() || !servos_prontos())
+    if (!livre_para_testar() || !servos_estao_prontos())
     {
         return;
     }
-    const uint8_t canal = (uint8_t)ajustes.servo_canal[K];
-    servo_escrever_us(canal, (uint16_t)ajustes.us_desvio[K]);  // atravessa a esteira
+    const uint8_t canal = (uint8_t)ajustes.canal_servo_do_destino[DESTINO];
+    servo_mover_para_pulso(canal, (uint16_t)ajustes.pulso_servo_desvio_us[DESTINO]);   // atravessa a esteira
     delay(600);
-    servo_escrever_us(canal, (uint16_t)ajustes.us_repouso[K]);  // volta
-    menu.aviso("Desviador testado");
+    servo_mover_para_pulso(canal, (uint16_t)ajustes.pulso_servo_repouso_us[DESTINO]);  // volta
+    menu.mostrar_aviso("Desviador testado");
 }
 
-static void acao_salvar()
+static void acao_salvar_ajustes()
 {
-    menu.aviso(ajustes_salvar() ? "Ajustes salvos" : "Erro ao salvar");
+    menu.mostrar_aviso(ajustes_salvar_na_memoria() ? "Ajustes salvos" : "Erro ao salvar");
 }
 
-static void acao_padrao()
+static void acao_restaurar_padrao()
 {
-    ajustes_padrao();
-    menu.aviso("Padrao: falta salvar");
+    ajustes_restaurar_padrao();
+    menu.mostrar_aviso("Padrao: falta salvar");
 }
 
 // ---------------------------------------------------------------------
-//  3.5) TESTES DE HARDWARE
+//  3.5) ROLO DA ESTEIRA (raio, teste de 1 volta e calibração pela régua)
 // ---------------------------------------------------------------------
-static int tela_entradas(int, Linhas l, int)
+static int32_t ler_raio_rolo() { return ajustes.raio_rolo_decimos_mm; }
+static void escrever_raio_rolo(int32_t v) { ajustes.raio_rolo_decimos_mm = v; }
+
+// Tela viva: mostra as contas com o raio atual
+static int tela_informacoes_rolo(int, LinhasDaTela linhas, int)
 {
-    snprintf(l[0], MENU_TEXTO_MAX, "Indutivo: %s", indutivo_bruto() ? "METAL" : "-");
-    snprintf(l[1], MENU_TEXTO_MAX, "IR1234: %d%d%d%d (1=tampa)", ir_presente(1), ir_presente(2),
-             ir_presente(3), ir_presente(4));
-    snprintf(l[2], MENU_TEXTO_MAX, "Emergencia: %s", emergencia_ativa() ? "PARAR" : "ok");
-    snprintf(l[3], MENU_TEXTO_MAX, "Enc CLK%d DT%d SW%d", encoder_clk(), encoder_dt(), encoder_sw_apertado());
-    snprintf(l[4], MENU_TEXTO_MAX, "Esteira pos %ld", (long)esteira_posicao());
+    const float raio_mm = ajustes.raio_rolo_decimos_mm / 10.0f;
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Raio: %.1f mm", raio_mm);
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "1 volta = %.1f mm", 2.0f * PI * raio_mm);
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "1 micropasso=%.4fmm", milimetros_por_micropasso());
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "%d micropassos/volta", MICROPASSOS_POR_VOLTA_DO_ROLO);
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "Separando: %ld mm/s", (long)ajustes.velocidade_esteira_mm_s);
     return 5;
 }
 
-static int tela_as7341(int, Linhas l, int)
+// Gira o rolo exatamente uma volta. Meça com a régua quanto a esteira andou:
+// deveria ser 2 × π × raio.
+static void acao_girar_uma_volta()
 {
-    if (!sensor_cor_pronto())
-    {
-        snprintf(l[0], MENU_TEXTO_MAX, "AS7341 nao responde");
-        snprintf(l[1], MENU_TEXTO_MAX, "(endereco 0x39)");
-        return 2;
-    }
-    LeituraCrua r;
-    if (!sensor_cor_ler(r))
-    {
-        snprintf(l[0], MENU_TEXTO_MAX, "Falha na leitura");
-        return 1;
-    }
-    snprintf(l[0], MENU_TEXTO_MAX, "F1 %u F2 %u", r.f[0], r.f[1]);
-    snprintf(l[1], MENU_TEXTO_MAX, "F3 %u F4 %u", r.f[2], r.f[3]);
-    snprintf(l[2], MENU_TEXTO_MAX, "F5 %u F6 %u", r.f[4], r.f[5]);
-    snprintf(l[3], MENU_TEXTO_MAX, "F7 %u F8 %u", r.f[6], r.f[7]);
-    snprintf(l[4], MENU_TEXTO_MAX, "CLR %u%s", r.clear, r.saturada ? " SATUROU" : "");
-    return 5;
-}
-
-static int32_t ler_led()
-{
-    return led_iluminacao_ligado() ? 1 : 0;
-}
-static void esc_led(int32_t v)
-{
-    led_iluminacao(v != 0);
-}
-static int32_t ler_ganho()
-{
-    return sensor_cor_ganho_indice();
-}
-static void esc_ganho(int32_t v)
-{
-    sensor_cor_definir_ganho((uint8_t)v);
-}
-
-// Servo avulso
-static int32_t servo_canal = 0;
-static int32_t servo_pulso = SERVO_US_CENTRO;
-static int32_t ler_servo_canal()
-{
-    return servo_canal;
-}
-static void esc_servo_canal(int32_t v)
-{
-    servo_canal = v;
-}
-static int32_t ler_servo_pulso()
-{
-    return servo_pulso;
-}
-static void esc_servo_pulso(int32_t v)
-{
-    servo_pulso = v;
-    if (!maquina_em_emergencia() && servos_prontos())
-    {
-        servo_escrever_us((uint8_t)servo_canal, (uint16_t)v);
-    }
-}
-static void acao_servo_centro()
-{
-    servo_pulso = SERVO_US_CENTRO;
     if (!livre_para_testar())
     {
         return;
     }
-    if (!servos_prontos())
-    {
-        menu.aviso("PCA9685 nao responde");
-        return;
-    }
-    servo_escrever_us((uint8_t)servo_canal, SERVO_US_CENTRO);
-    menu.aviso("Servo no centro");
+    esteira_andar_micropassos(MICROPASSOS_POR_VOLTA_DO_ROLO);
+    char texto[MENU_TAMANHO_TEXTO];
+    snprintf(texto, sizeof(texto), "1 volta=%.1fmm?", 2.0f * PI * (ajustes.raio_rolo_decimos_mm / 10.0f));
+    menu.mostrar_aviso(texto, 5000);
 }
-static void acao_servo_soltar()
+
+// Calibração pela régua, em 3 etapas:
+//   1) marque a esteira e clique: ela anda DISTANCIA_CALIBRACAO_ROLO_MM "teóricos";
+//   2) meça quanto andou de verdade e gire até mostrar esse número; clique;
+//   3) o ESP calcula o raio novo e salva.
+// A conta: se mandamos andar 500 mm e andou 520 mm, cada volta anda mais do
+// que achávamos, então o raio real é maior:  raio_novo = raio_atual × 520 / 500
+enum EtapaCalibracaoRolo
 {
-    if (!servos_prontos())
+    ETAPA_ESPERANDO_INICIO,
+    ETAPA_ESTEIRA_ANDANDO,
+    ETAPA_DIGITANDO_MEDIDA,
+    ETAPA_TERMINADO
+};
+static int etapa_calibracao_rolo = ETAPA_ESPERANDO_INICIO;
+static int32_t distancia_medida_na_regua_mm = DISTANCIA_CALIBRACAO_ROLO_MM;
+
+static int tela_calibrar_rolo_com_regua(int evento, LinhasDaTela linhas, int)
+{
+    if (evento == EVENTO_ENTRAR)
     {
-        menu.aviso("PCA9685 nao responde");
+        etapa_calibracao_rolo = ETAPA_ESPERANDO_INICIO;
+        distancia_medida_na_regua_mm = DISTANCIA_CALIBRACAO_ROLO_MM;
+    }
+    else if (evento == EVENTO_SAIR)
+    {
+        esteira_parar_com_rampa();  // saiu no meio: para a esteira
+    }
+
+    switch (etapa_calibracao_rolo)
+    {
+        case ETAPA_ESPERANDO_INICIO:
+            if (evento == EVENTO_CLIQUE && livre_para_testar())
+            {
+                esteira_andar_milimetros((float)DISTANCIA_CALIBRACAO_ROLO_MM);
+                etapa_calibracao_rolo = ETAPA_ESTEIRA_ANDANDO;
+            }
+            snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Marque a esteira com");
+            snprintf(linhas[1], MENU_TAMANHO_TEXTO, "caneta na regua.");
+            snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Clique: anda %d mm", DISTANCIA_CALIBRACAO_ROLO_MM);
+            snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Raio atual: %.1f mm", ajustes.raio_rolo_decimos_mm / 10.0f);
+            return 4;
+
+        case ETAPA_ESTEIRA_ANDANDO:
+            if (!esteira_esta_andando())
+            {
+                etapa_calibracao_rolo = ETAPA_DIGITANDO_MEDIDA;  // parou: hora de medir
+            }
+            snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Andando...");
+            return 1;
+
+        case ETAPA_DIGITANDO_MEDIDA:
+            if (evento == EVENTO_DIREITA)
+            {
+                distancia_medida_na_regua_mm++;
+            }
+            else if (evento == EVENTO_ESQUERDA && distancia_medida_na_regua_mm > 1)
+            {
+                distancia_medida_na_regua_mm--;
+            }
+            else if (evento == EVENTO_CLIQUE)
+            {
+                // Regra de três: raio_novo = raio_atual × medido / mandado
+                int32_t raio_novo = (int32_t)lroundf((float)ajustes.raio_rolo_decimos_mm *
+                                                     (float)distancia_medida_na_regua_mm /
+                                                     (float)DISTANCIA_CALIBRACAO_ROLO_MM);
+                raio_novo = constrain(raio_novo, RAIO_ROLO_MINIMO_DECIMOS_MM, RAIO_ROLO_MAXIMO_DECIMOS_MM);
+                ajustes.raio_rolo_decimos_mm = raio_novo;
+                ajustes_salvar_na_memoria();
+                etapa_calibracao_rolo = ETAPA_TERMINADO;
+            }
+            snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Quanto andou na");
+            snprintf(linhas[1], MENU_TAMANHO_TEXTO, "regua? (gire)");
+            snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Medido: %ld mm", (long)distancia_medida_na_regua_mm);
+            snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Clique para calcular");
+            return 4;
+
+        default:  // ETAPA_TERMINADO
+            if (evento == EVENTO_CLIQUE)
+            {
+                etapa_calibracao_rolo = ETAPA_ESPERANDO_INICIO;  // clique: faz de novo para conferir
+            }
+            snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Raio novo: %.1f mm", ajustes.raio_rolo_decimos_mm / 10.0f);
+            snprintf(linhas[1], MENU_TAMANHO_TEXTO, "SALVO na memoria!");
+            snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Clique: conferir de");
+            snprintf(linhas[3], MENU_TAMANHO_TEXTO, "novo. Segure: sair");
+            return 4;
+    }
+}
+
+// ---------------------------------------------------------------------
+//  3.6) TESTES DE HARDWARE
+// ---------------------------------------------------------------------
+static int tela_entradas(int, LinhasDaTela linhas, int)
+{
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Indutivo: %s", sensor_indutivo_leitura_unica() ? "METAL" : "-");
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "IR1234: %d%d%d%d (1=tampa)", sensor_ir_ve_tampa(1), sensor_ir_ve_tampa(2),
+             sensor_ir_ve_tampa(3), sensor_ir_ve_tampa(4));
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Emergencia: %s", botao_emergencia_leitura_unica() ? "PARAR" : "ok");
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Enc CLK%d DT%d SW%d", encoder_pino_clk(), encoder_pino_dt(),
+             encoder_botao_apertado());
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "Esteira pos %ld", (long)esteira_posicao_atual());
+    return 5;
+}
+
+static int tela_sensor_cor_ao_vivo(int, LinhasDaTela linhas, int)
+{
+    if (!sensor_cor_esta_pronto())
+    {
+        snprintf(linhas[0], MENU_TAMANHO_TEXTO, "AS7341 nao responde");
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "(endereco 0x39)");
+        return 2;
+    }
+    LeituraSensorCor leitura;
+    if (!sensor_cor_fazer_leitura(leitura))
+    {
+        snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Falha na leitura");
+        return 1;
+    }
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "F1 %u F2 %u", leitura.canais_f1_a_f8[0], leitura.canais_f1_a_f8[1]);
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "F3 %u F4 %u", leitura.canais_f1_a_f8[2], leitura.canais_f1_a_f8[3]);
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "F5 %u F6 %u", leitura.canais_f1_a_f8[4], leitura.canais_f1_a_f8[5]);
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "F7 %u F8 %u", leitura.canais_f1_a_f8[6], leitura.canais_f1_a_f8[7]);
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "CLR %u%s", leitura.canal_clear, leitura.saturou ? " SATUROU" : "");
+    return 5;
+}
+
+static int32_t ler_led()             { return led_iluminacao_esta_ligado() ? 1 : 0; }
+static void escrever_led(int32_t v)  { led_iluminacao_ligar(v != 0); }
+static int32_t ler_ganho()            { return sensor_cor_indice_ganho(); }
+static void escrever_ganho(int32_t v) { sensor_cor_definir_ganho((uint8_t)v); }
+
+// Servo avulso (para testar um canal qualquer)
+static int32_t canal_servo_teste = 0;
+static int32_t pulso_servo_teste = SERVO_PULSO_CENTRO_US;
+static int32_t ler_canal_servo_teste()            { return canal_servo_teste; }
+static void escrever_canal_servo_teste(int32_t v) { canal_servo_teste = v; }
+static int32_t ler_pulso_servo_teste()            { return pulso_servo_teste; }
+static void escrever_pulso_servo_teste(int32_t v)
+{
+    pulso_servo_teste = v;
+    if (!maquina_em_emergencia() && servos_estao_prontos())
+    {
+        servo_mover_para_pulso((uint8_t)canal_servo_teste, (uint16_t)v);  // o servo acompanha o giro
+    }
+}
+static void acao_servo_no_centro()
+{
+    pulso_servo_teste = SERVO_PULSO_CENTRO_US;
+    if (!livre_para_testar())
+    {
         return;
     }
-    servo_desligar((uint8_t)servo_canal);
-    menu.aviso("Servo solto");
+    if (!servos_estao_prontos())
+    {
+        menu.mostrar_aviso("PCA9685 nao responde");
+        return;
+    }
+    servo_mover_para_pulso((uint8_t)canal_servo_teste, SERVO_PULSO_CENTRO_US);
+    menu.mostrar_aviso("Servo no centro");
+}
+static void acao_soltar_servo()
+{
+    if (!servos_estao_prontos())
+    {
+        menu.mostrar_aviso("PCA9685 nao responde");
+        return;
+    }
+    servo_soltar((uint8_t)canal_servo_teste);
+    menu.mostrar_aviso("Servo solto");
 }
 
 // Esteira avulsa
-static int32_t esteira_hab = 0;
-static int32_t teste_mm = 50;
-static int32_t ler_esteira_hab()
-{
-    return esteira_hab;
-}
-static void esc_esteira_hab(int32_t v)
+static int32_t motor_esteira_energizado = 0;
+static int32_t distancia_teste_esteira_mm = 50;
+static int32_t ler_motor_energizado() { return motor_esteira_energizado; }
+static void escrever_motor_energizado(int32_t v)
 {
     if (v != 0 && !livre_para_testar())
     {
         return;
     }
-    esteira_hab = v;
-    esteira_habilitar(v != 0);
+    motor_esteira_energizado = v;
+    esteira_energizar_motor(v != 0);
 }
-static int32_t ler_teste_mm()
-{
-    return teste_mm;
-}
-static void esc_teste_mm(int32_t v)
-{
-    teste_mm = v;
-}
-static void acao_andar()
+static int32_t ler_distancia_teste()            { return distancia_teste_esteira_mm; }
+static void escrever_distancia_teste(int32_t v) { distancia_teste_esteira_mm = v; }
+static void acao_esteira_andar()
 {
     if (livre_para_testar())
     {
-        esteira_mover_mm((float)teste_mm);
-        menu.aviso("Andando...");
+        esteira_andar_milimetros((float)distancia_teste_esteira_mm);
+        menu.mostrar_aviso("Andando...");
     }
 }
-static void acao_voltar()
+static void acao_esteira_voltar()
 {
     if (livre_para_testar())
     {
-        esteira_mover_mm(-(float)teste_mm);
-        menu.aviso("Voltando...");
+        esteira_andar_milimetros(-(float)distancia_teste_esteira_mm);  // negativo = para trás
+        menu.mostrar_aviso("Voltando...");
     }
 }
 static void acao_esteira_parar()
 {
-    esteira_parar_suave();
-    menu.aviso("Parando...");
+    esteira_parar_com_rampa();
+    menu.mostrar_aviso("Parando...");
 }
 
 // Saídas PWM avulsas
-static int32_t ler_vib1()
-{
-    return vibracao_percentual(1);
-}
-static void esc_vib1(int32_t v)
+static int32_t ler_vibracao_1() { return vibracao_potencia_atual(1); }
+static void escrever_vibracao_1(int32_t v)
 {
     if (livre_para_testar())
     {
-        vibracao_definir(1, (uint8_t)v);
+        vibracao_definir_potencia(1, (uint8_t)v);
     }
 }
-static int32_t ler_vib2()
-{
-    return vibracao_percentual(2);
-}
-static void esc_vib2(int32_t v)
+static int32_t ler_vibracao_2() { return vibracao_potencia_atual(2); }
+static void escrever_vibracao_2(int32_t v)
 {
     if (livre_para_testar())
     {
-        vibracao_definir(2, (uint8_t)v);
+        vibracao_definir_potencia(2, (uint8_t)v);
     }
 }
-static int32_t ler_motor_cc()
-{
-    return motor_cc_percentual();
-}
-static void esc_motor_cc(int32_t v)
+static int32_t ler_motor_cc() { return motor_cc_potencia_atual(); }
+static void escrever_motor_cc(int32_t v)
 {
     if (livre_para_testar())
     {
-        motor_cc_definir((uint8_t)v);
+        motor_cc_definir_potencia((uint8_t)v);
     }
 }
 
-static void acao_i2c()
+static void acao_varredura_i2c()
 {
     Serial.println("\n[I2C] Varredura:");
-    int achados = 0;
+    int encontrados = 0;
     for (uint8_t endereco = 1; endereco < 127; endereco++)
     {
         Wire.beginTransmission(endereco);
-        if (Wire.endTransmission() == 0)
+        if (Wire.endTransmission() == 0)  // 0 = alguém respondeu neste endereço
         {
             Serial.printf("  0x%02X\n", endereco);
-            achados++;
+            encontrados++;
         }
     }
-    char texto[MENU_TEXTO_MAX];
-    snprintf(texto, sizeof(texto), "I2C: %d achados", achados);
-    menu.aviso(texto, 3000);
+    char texto[MENU_TAMANHO_TEXTO];
+    snprintf(texto, sizeof(texto), "I2C: %d achados", encontrados);
+    menu.mostrar_aviso(texto, 3000);
 }
 
 static void acao_parar_tudo()
 {
     maquina_parar_tudo();
-    esteira_hab = 0;
-    menu.aviso("Tudo parado");
+    motor_esteira_energizado = 0;
+    menu.mostrar_aviso("Tudo parado");
 }
 
 // ---------------------------------------------------------------------
-//  3.6) WI-FI E E-MAIL
+//  3.7) WI-FI E RELATÓRIO
 // ---------------------------------------------------------------------
-static int32_t ler_wifi()
-{
-    return rede_ligada() ? 1 : 0;
-}
-static void esc_wifi(int32_t v)
-{
-    rede_ligar(v != 0);
-}
+static int32_t ler_wifi_ligado()            { return rede_wifi_do_esp_ligado() ? 1 : 0; }
+static void escrever_wifi_ligado(int32_t v) { rede_ligar_wifi_do_esp(v != 0); }
 
-static int tela_conectar(int, Linhas l, int)
+static int tela_como_conectar(int, LinhasDaTela linhas, int)
 {
-    snprintf(l[0], MENU_TEXTO_MAX, "Rede: %s", WIFI_NOME);
-    snprintf(l[1], MENU_TEXTO_MAX, "Senha: %s", WIFI_SENHA);
-    snprintf(l[2], MENU_TEXTO_MAX, "Abra 192.168.4.1");
-    snprintf(l[3], MENU_TEXTO_MAX, "Conectados: %d", rede_clientes());
-    snprintf(l[4], MENU_TEXTO_MAX, "Wi-Fi %s", rede_ligada() ? "ligado" : "DESLIGADO");
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Rede: %s", WIFI_DO_ESP_NOME);
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Senha: %s", WIFI_DO_ESP_SENHA);
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Abra 192.168.4.1");
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Conectados: %d", rede_aparelhos_conectados());
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "Wi-Fi %s", rede_wifi_do_esp_ligado() ? "ligado" : "DESLIGADO");
     return 5;
 }
 
-static void acao_enviar_email()
+static void acao_enviar_relatorio()
 {
-    if (email_enviar_relatorio())
+    if (relatorio_nuvem_enviar_sessao())
     {
-        menu.aviso("Enviando relatorio");
+        menu.mostrar_aviso("Enviando relatorio");
     }
     else
     {
-        menu.aviso(email_ocupado() ? "Ja esta enviando" : "Escolha o e-mail");
+        menu.mostrar_aviso(relatorio_nuvem_situacao(), 3000);  // mostra o motivo
     }
 }
 
-static int tela_envio(int, Linhas l, int)
+static int tela_situacao_do_envio(int, LinhasDaTela linhas, int)
 {
-    snprintf(l[0], MENU_TEXTO_MAX, "Envio do relatorio:");
-    snprintf(l[1], MENU_TEXTO_MAX, "%s", email_situacao());
-    snprintf(l[2], MENU_TEXTO_MAX, "Para: %.15s", rede_email_atual()[0] ? rede_email_atual() : "(nenhum)");
-    return 3;
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Envio do relatorio:");
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "%s", relatorio_nuvem_situacao());
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Para: %.15s", rede_email_escolhido()[0] ? rede_email_escolhido() : "(nenhum)");
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Wi-Fi: %.14s",
+             rede_wifi_internet_nome()[0] ? rede_wifi_internet_nome() : "(nenhum)");
+    return 4;
 }
 
-static int tela_email(int, Linhas l, int)
+static int tela_email_escolhido(int, LinhasDaTela linhas, int)
 {
-    const char* email = rede_email_atual();
-    snprintf(l[0], MENU_TEXTO_MAX, "E-mail do relatorio:");
+    const char* email = rede_email_escolhido();
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "E-mail do relatorio:");
     if (email[0] == '\0')
     {
-        snprintf(l[1], MENU_TEXTO_MAX, "(nenhum escolhido)");
-        snprintf(l[2], MENU_TEXTO_MAX, "Conecte no Wi-Fi do");
-        snprintf(l[3], MENU_TEXTO_MAX, "ESP para escolher.");
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "(nenhum escolhido)");
+        snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Conecte no Wi-Fi do");
+        snprintf(linhas[3], MENU_TAMANHO_TEXTO, "ESP para escolher.");
         return 4;
     }
     // O e-mail pode ser maior que a tela: quebra em pedaços de 21 letras
-    const int largura = 21;
-    const int tam = (int)strlen(email);
-    int n = 1;
-    for (int ini = 0; ini < tam && n < 5; ini += largura, n++)
+    const int letras_por_linha = 21;
+    const int tamanho_email = (int)strlen(email);
+    int linha = 1;
+    for (int inicio = 0; inicio < tamanho_email && linha < 5; inicio += letras_por_linha, linha++)
     {
-        snprintf(l[n], MENU_TEXTO_MAX, "%.21s", email + ini);
+        snprintf(linhas[linha], MENU_TAMANHO_TEXTO, "%.21s", email + inicio);
     }
-    return n;
+    return linha;
 }
 
 // =====================================================================
 //  4) A ÁRVORE DO MENU
-//  Cada submenu é uma lista; o item "pai" aponta para ela.
+//  Cada lista abaixo é uma "tela" do menu. Um item_submenu abre outra lista.
+//  Para entender o menu, comece pelo MENU_PRINCIPAL (no fim) e vá subindo.
 // =====================================================================
-static_assert(NUM_CORES == 6, "As listas abaixo têm 6 cores: ajuste MENU_CALIBRAR e MENU_DESTINOS");
+static_assert(QUANTIDADE_CORES == 6, "As listas abaixo têm 6 cores: ajuste MENU_CALIBRAR e MENU_DESVIADORES");
 
 static const Item MENU_SEPARAR[] = {
-    item_acao("Iniciar", acao_iniciar),
-    item_acao("Parar", acao_parar),
-    item_vivo("Painel ao vivo", tela_painel),
+    item_acao("Iniciar", acao_iniciar_separacao),
+    item_acao("Parar", acao_parar_separacao),
+    item_vivo("Painel ao vivo", tela_painel_ao_vivo),
 };
 
 static const Item MENU_RESULTADOS[] = {
     item_vivo("Contagem", tela_contagem),
-    item_vivo("Ultima tampa", tela_ultima),
-    item_acao("Relatorio no Serial", acao_relatorio_serial),
-    item_acao("Zerar contagem", acao_zerar),
+    item_vivo("Ultima tampa", tela_ultima_tampa),
+    item_acao("Relatorio no Serial", acao_relatorio_no_serial),
+    item_acao("Zerar contagem", acao_zerar_contagem),
 };
 
-// Os itens do desviador do destino K: qual servo, onde fica e as duas posições.
-// (a macro só evita repetir o mesmo texto 7 vezes; K = 0 Metal, 1..6 cores)
-#define ITENS_DESVIADOR(K)                                                                                   \
-    item_valor("Servo canal", ler_canal<K>, esc_canal<K>, 0, SERVOS_QTD - 1, 1),                             \
-        item_valor("Distancia mm", ler_dist<K>, esc_dist<K>, 0, 3000, 5),                                    \
-        item_valor("Repouso us", ler_repouso<K>, esc_repouso<K>, SERVO_US_MIN, SERVO_US_MAX, 10),            \
-        item_valor("Desvio us", ler_desvio<K>, esc_desvio<K>, SERVO_US_MIN, SERVO_US_MAX, 10),               \
-        item_acao("Testar desvio", acao_testar_desviador<K>), item_acao("Salvar ajustes", acao_salvar)
+// Os itens do desviador de um destino: qual servo, a distância e as duas posições.
+// (a macro só evita escrever a mesma lista 7 vezes; D = 0 metal, 1..6 cores)
+#define ITENS_DO_DESVIADOR(D)                                                                                      \
+    item_valor("Servo canal", ler_canal_servo<D>, escrever_canal_servo<D>, 0, QUANTIDADE_CANAIS_SERVO - 1, 1),     \
+        item_valor("Distancia mm", ler_distancia_desviador<D>, escrever_distancia_desviador<D>, 0, 3000, 5),       \
+        item_valor("Repouso us", ler_pulso_repouso<D>, escrever_pulso_repouso<D>, SERVO_PULSO_MINIMO_US,           \
+                   SERVO_PULSO_MAXIMO_US, 10),                                                                     \
+        item_valor("Desvio us", ler_pulso_desvio<D>, escrever_pulso_desvio<D>, SERVO_PULSO_MINIMO_US,              \
+                   SERVO_PULSO_MAXIMO_US, 10),                                                                     \
+        item_acao("Testar desvio", acao_testar_desviador<D>), item_acao("Salvar ajustes", acao_salvar_ajustes)
 
-// Calibrar cores > <cor>: calibra a cor E configura o servo dela, tudo no mesmo lugar.
+// Calibrar cores > <cor>: calibra a cor E ajusta o servo dela no mesmo lugar.
 // A cor C (0..5) vai para o destino C+1 (o destino 0 é o metal).
-#define ITENS_COR(C) {item_tela("Calibrar 8 tampas", tela_cal<C>), ITENS_DESVIADOR((C) + 1)}
-static const Item COR_0[] = ITENS_COR(0);
-static const Item COR_1[] = ITENS_COR(1);
-static const Item COR_2[] = ITENS_COR(2);
-static const Item COR_3[] = ITENS_COR(3);
-static const Item COR_4[] = ITENS_COR(4);
-static const Item COR_5[] = ITENS_COR(5);
+#define ITENS_DA_COR(C) {item_tela("Calibrar 8 tampas", tela_calibrar_cor<C>), ITENS_DO_DESVIADOR((C) + 1)}
+static const Item ITENS_COR_0[] = ITENS_DA_COR(0);
+static const Item ITENS_COR_1[] = ITENS_DA_COR(1);
+static const Item ITENS_COR_2[] = ITENS_DA_COR(2);
+static const Item ITENS_COR_3[] = ITENS_DA_COR(3);
+static const Item ITENS_COR_4[] = ITENS_DA_COR(4);
+static const Item ITENS_COR_5[] = ITENS_DA_COR(5);
 
 static const Item MENU_CALIBRAR[] = {
-    item_submenu(NOMES_DESTINO[1], COR_0),    item_submenu(NOMES_DESTINO[2], COR_1),
-    item_submenu(NOMES_DESTINO[3], COR_2),    item_submenu(NOMES_DESTINO[4], COR_3),
-    item_submenu(NOMES_DESTINO[5], COR_4),    item_submenu(NOMES_DESTINO[6], COR_5),
-    item_tela("Testar leitura", tela_testar), item_vivo("Situacao", tela_situacao),
-    item_tela("Apagar uma cor", tela_apagar),
+    item_submenu(NOME_DO_DESTINO[1], ITENS_COR_0),  item_submenu(NOME_DO_DESTINO[2], ITENS_COR_1),
+    item_submenu(NOME_DO_DESTINO[3], ITENS_COR_2),  item_submenu(NOME_DO_DESTINO[4], ITENS_COR_3),
+    item_submenu(NOME_DO_DESTINO[5], ITENS_COR_4),  item_submenu(NOME_DO_DESTINO[6], ITENS_COR_5),
+    item_tela("Testar leitura", tela_testar_leitura), item_vivo("Situacao", tela_situacao_das_cores),
+    item_tela("Apagar uma cor", tela_apagar_cor),
 };
 
-// Ajustes > Servos e desvios > <destino>: os mesmos itens (sem calibrar; inclui o Metal)
-static const Item DESVIADOR_0[] = {ITENS_DESVIADOR(0)};
-static const Item DESVIADOR_1[] = {ITENS_DESVIADOR(1)};
-static const Item DESVIADOR_2[] = {ITENS_DESVIADOR(2)};
-static const Item DESVIADOR_3[] = {ITENS_DESVIADOR(3)};
-static const Item DESVIADOR_4[] = {ITENS_DESVIADOR(4)};
-static const Item DESVIADOR_5[] = {ITENS_DESVIADOR(5)};
-static const Item DESVIADOR_6[] = {ITENS_DESVIADOR(6)};
+// Ajustes > Servos e desvios > <destino>: os mesmos itens, sem calibrar (inclui o metal)
+static const Item ITENS_DESVIADOR_0[] = {ITENS_DO_DESVIADOR(0)};
+static const Item ITENS_DESVIADOR_1[] = {ITENS_DO_DESVIADOR(1)};
+static const Item ITENS_DESVIADOR_2[] = {ITENS_DO_DESVIADOR(2)};
+static const Item ITENS_DESVIADOR_3[] = {ITENS_DO_DESVIADOR(3)};
+static const Item ITENS_DESVIADOR_4[] = {ITENS_DO_DESVIADOR(4)};
+static const Item ITENS_DESVIADOR_5[] = {ITENS_DO_DESVIADOR(5)};
+static const Item ITENS_DESVIADOR_6[] = {ITENS_DO_DESVIADOR(6)};
 
-static const Item MENU_DESTINOS[] = {
-    item_submenu(NOMES_DESTINO[0], DESVIADOR_0), item_submenu(NOMES_DESTINO[1], DESVIADOR_1),
-    item_submenu(NOMES_DESTINO[2], DESVIADOR_2), item_submenu(NOMES_DESTINO[3], DESVIADOR_3),
-    item_submenu(NOMES_DESTINO[4], DESVIADOR_4), item_submenu(NOMES_DESTINO[5], DESVIADOR_5),
-    item_submenu(NOMES_DESTINO[6], DESVIADOR_6),
+static const Item MENU_DESVIADORES[] = {
+    item_submenu(NOME_DO_DESTINO[0], ITENS_DESVIADOR_0), item_submenu(NOME_DO_DESTINO[1], ITENS_DESVIADOR_1),
+    item_submenu(NOME_DO_DESTINO[2], ITENS_DESVIADOR_2), item_submenu(NOME_DO_DESTINO[3], ITENS_DESVIADOR_3),
+    item_submenu(NOME_DO_DESTINO[4], ITENS_DESVIADOR_4), item_submenu(NOME_DO_DESTINO[5], ITENS_DESVIADOR_5),
+    item_submenu(NOME_DO_DESTINO[6], ITENS_DESVIADOR_6),
+};
+
+// Ajustes > Rolo da esteira. O raio aparece com uma casa decimal (175 -> "17.5")
+static const Item MENU_ROLO_DA_ESTEIRA[] = {
+    item_valor("Raio do rolo mm", ler_raio_rolo, escrever_raio_rolo, RAIO_ROLO_MINIMO_DECIMOS_MM,
+               RAIO_ROLO_MAXIMO_DECIMOS_MM, 1, 1),
+    item_acao("Girar 1 volta", acao_girar_uma_volta),
+    item_tela("Calibrar c/ regua", tela_calibrar_rolo_com_regua),
+    item_vivo("Ver contas", tela_informacoes_rolo),
+    item_acao("Salvar ajustes", acao_salvar_ajustes),
 };
 
 static const Item MENU_AJUSTES[] = {
-    item_valor("Limiar T x10", ler_t, esc_t, 10, 300, 5),
-    item_valor("Velocidade mm/s", ler_vel, esc_vel, 5, 200, 5),
-    item_valor("Vibracao %", ler_vib, esc_vib, 0, 100, 5),
-    item_valor("IR1>leitor mm", ler_ir_leitor, esc_ir_leitor, 0, 300, 1),
-    item_valor("Fim esteira mm", ler_fim, esc_fim, 50, 3000, 10),
-    item_submenu("Servos e desvios", MENU_DESTINOS),
-    item_acao("Salvar ajustes", acao_salvar),
-    item_acao("Restaurar padrao", acao_padrao),
+    item_valor("Limiar T x10", ler_limiar_T, escrever_limiar_T, 10, 300, 5),
+    item_valor("Velocidade mm/s", ler_velocidade, escrever_velocidade, 5, 200, 5),
+    item_valor("Vibracao %", ler_vibracao, escrever_vibracao, 0, 100, 5),
+    item_valor("IR1>leitor mm", ler_ir1_ate_leitor, escrever_ir1_ate_leitor, 0, 300, 1),
+    item_valor("Fim esteira mm", ler_leitor_ate_fim, escrever_leitor_ate_fim, 50, 3000, 10),
+    item_submenu("Rolo da esteira", MENU_ROLO_DA_ESTEIRA),
+    item_submenu("Servos e desvios", MENU_DESVIADORES),
+    item_acao("Salvar ajustes", acao_salvar_ajustes),
+    item_acao("Restaurar padrao", acao_restaurar_padrao),
 };
 
 static const Item MENU_TESTE_SERVOS[] = {
-    item_valor("Canal", ler_servo_canal, esc_servo_canal, 0, SERVOS_QTD - 1, 1),
-    item_valor("Pulso us", ler_servo_pulso, esc_servo_pulso, SERVO_US_MIN, SERVO_US_MAX, 10),
-    item_acao("Centro", acao_servo_centro),
-    item_acao("Soltar servo", acao_servo_soltar),
+    item_valor("Canal", ler_canal_servo_teste, escrever_canal_servo_teste, 0, QUANTIDADE_CANAIS_SERVO - 1, 1),
+    item_valor("Pulso us", ler_pulso_servo_teste, escrever_pulso_servo_teste, SERVO_PULSO_MINIMO_US,
+               SERVO_PULSO_MAXIMO_US, 10),
+    item_acao("Centro", acao_servo_no_centro),
+    item_acao("Soltar servo", acao_soltar_servo),
 };
 
 static const Item MENU_TESTE_ESTEIRA[] = {
-    item_valor("Habilitar", ler_esteira_hab, esc_esteira_hab, 0, 1, 1),
-    item_valor("Distancia mm", ler_teste_mm, esc_teste_mm, 5, 500, 5),
-    item_acao("Andar", acao_andar),
-    item_acao("Voltar", acao_voltar),
+    item_valor("Energizar", ler_motor_energizado, escrever_motor_energizado, 0, 1, 1),
+    item_valor("Distancia mm", ler_distancia_teste, escrever_distancia_teste, 5, 500, 5),
+    item_acao("Andar", acao_esteira_andar),
+    item_acao("Voltar", acao_esteira_voltar),
     item_acao("Parar", acao_esteira_parar),
 };
 
 static const Item MENU_TESTE_PWM[] = {
-    item_valor("Vibracao 1 %", ler_vib1, esc_vib1, 0, 100, 5),
-    item_valor("Vibracao 2 %", ler_vib2, esc_vib2, 0, 100, 5),
-    item_valor("Motor CC %", ler_motor_cc, esc_motor_cc, 0, 100, 5),
+    item_valor("Vibracao 1 %", ler_vibracao_1, escrever_vibracao_1, 0, 100, 5),
+    item_valor("Vibracao 2 %", ler_vibracao_2, escrever_vibracao_2, 0, 100, 5),
+    item_valor("Motor CC %", ler_motor_cc, escrever_motor_cc, 0, 100, 5),
 };
 
 static const Item MENU_TESTES[] = {
-    item_vivo("Entradas", tela_entradas),         item_vivo("AS7341 ao vivo", tela_as7341),
-    item_valor("LED", ler_led, esc_led, 0, 1, 1), item_valor("Ganho AS7341", ler_ganho, esc_ganho, 0, 10, 1),
-    item_submenu("Servos", MENU_TESTE_SERVOS),    item_submenu("Esteira", MENU_TESTE_ESTEIRA),
-    item_submenu("Saidas PWM", MENU_TESTE_PWM),   item_acao("Varredura I2C", acao_i2c),
+    item_vivo("Entradas", tela_entradas),
+    item_vivo("AS7341 ao vivo", tela_sensor_cor_ao_vivo),
+    item_valor("LED", ler_led, escrever_led, 0, 1, 1),
+    item_valor("Ganho AS7341", ler_ganho, escrever_ganho, 0, 10, 1),
+    item_submenu("Servos", MENU_TESTE_SERVOS),
+    item_submenu("Esteira", MENU_TESTE_ESTEIRA),
+    item_submenu("Saidas PWM", MENU_TESTE_PWM),
+    item_acao("Varredura I2C", acao_varredura_i2c),
     item_acao("Parar tudo", acao_parar_tudo),
 };
 
 static const Item MENU_WIFI[] = {
-    item_valor("Wi-Fi ligado", ler_wifi, esc_wifi, 0, 1, 1),
-    item_vivo("Como conectar", tela_conectar),
-    item_vivo("E-mail escolhido", tela_email),
-    item_acao("Enviar p/ nuvem", acao_enviar_email),
-    item_vivo("Situacao do envio", tela_envio),
+    item_valor("Wi-Fi ligado", ler_wifi_ligado, escrever_wifi_ligado, 0, 1, 1),
+    item_vivo("Como conectar", tela_como_conectar),
+    item_vivo("E-mail escolhido", tela_email_escolhido),
+    item_acao("Enviar relatorio", acao_enviar_relatorio),
+    item_vivo("Situacao do envio", tela_situacao_do_envio),
 };
 
-static const Item MENU_RAIZ[] = {
+static const Item MENU_PRINCIPAL[] = {
     item_submenu("Separar", MENU_SEPARAR),         item_submenu("Resultados", MENU_RESULTADOS),
     item_submenu("Calibrar cores", MENU_CALIBRAR), item_submenu("Ajustes", MENU_AJUSTES),
     item_submenu("Testes", MENU_TESTES),           item_submenu("Wi-Fi e e-mail", MENU_WIFI),
@@ -1029,48 +1099,47 @@ static const Item MENU_RAIZ[] = {
 // =====================================================================
 //  5) INÍCIO E LOOP
 // =====================================================================
-static bool emergencia_anterior = false;
+static bool emergencia_na_volta_anterior = false;
 
 void interface_iniciar()
 {
     encoder_iniciar();
-    Tela* tela = &tela_serial;
-#if USAR_OLED
-    // reset = true; periphBegin = false: o Wire já foi iniciado no main (pinos 21/22, 100 kHz)
-    if (oled.begin(SSD1306_SWITCHCAPVCC, I2C_ADDR_OLED, true, false))
+    Tela* tela_escolhida = &tela_serial;  // se o OLED não responder, usa o Serial
+    // true = reinicia o display; false = não inicia o Wire de novo (o main já fez isso)
+    if (display_oled.begin(SSD1306_SWITCHCAPVCC, ENDERECO_I2C_OLED, true, false))
     {
-        tela = &tela_oled;
+        tela_escolhida = &tela_oled;
     }
     else
     {
         Serial.println("AVISO: OLED nao respondeu em 0x3C: o menu vai aparecer no Serial.");
     }
-#endif
-    menu.iniciar(MENU_RAIZ, sizeof(MENU_RAIZ) / sizeof(MENU_RAIZ[0]), "SEPARADORA TCC", tela);
+    menu.iniciar(MENU_PRINCIPAL, sizeof(MENU_PRINCIPAL) / sizeof(MENU_PRINCIPAL[0]), "SEPARADORA TCC",
+                 tela_escolhida);
 }
 
 void interface_loop()
 {
     // Emergência: avisa na tela e ignora o encoder até ser liberada
-    const bool emergencia = maquina_em_emergencia();
-    if (emergencia != emergencia_anterior)
+    const bool emergencia_agora = maquina_em_emergencia();
+    if (emergencia_agora != emergencia_na_volta_anterior)
     {
-        emergencia_anterior = emergencia;
-        if (emergencia)
+        emergencia_na_volta_anterior = emergencia_agora;
+        if (emergencia_agora)
         {
-            esteira_hab = 0;
-            menu.aviso("EMERGENCIA!", 3600000UL);
+            motor_esteira_energizado = 0;
+            menu.mostrar_aviso("EMERGENCIA!", 3600000UL);  // fica até liberar (1 hora no máximo)
         }
         else
         {
-            menu.aviso("Emergencia liberada", 2000);
+            menu.mostrar_aviso("Emergencia liberada", 2000);
         }
     }
 
-    const int ev = encoder_proximo_evento();
-    if (ev != EV_NADA && !emergencia)
+    const int evento = encoder_proximo_evento();
+    if (evento != EVENTO_NADA && !emergencia_agora)
     {
-        menu.evento(ev);
+        menu.tratar_evento(evento);
     }
     menu.atualizar(millis());
 }

@@ -1,164 +1,169 @@
 // =====================================================================
-//  projeto.h - declarações das funções, separadas por arquivo
+//  projeto.h - "índice" do programa: a lista de todas as funções que um
+//  arquivo .cpp oferece para os outros usarem, separadas por arquivo.
+//
+//  Mapa do programa:
+//    main.cpp       setup() e loop(): liga tudo e chama cada parte sem parar
+//    hardware.cpp   conversa com as peças (motores, servos, sensores, LED)
+//    maquina.cpp    o "cérebro": ajustes, calibração, decisão da cor,
+//                   ciclo da esteira, contagem e emergência
+//    interface.cpp  encoder + display OLED + árvore do menu
+//    rede.cpp       Wi-Fi do ESP32 e a página de configuração (192.168.4.1)
+//    relatorio_nuvem.cpp  envio do relatório: Firebase + gatilho do e-mail
+//    bancada.cpp    comandos de teste digitados no Serial Monitor
+//    lib/cor_math   contas da cor;  lib/ui_logica  lógica do menu
 // =====================================================================
-#pragma once // para abrir o arquivo somente uma vez mesmo sendo chamado varias vezes
+#pragma once
 #include <Arduino.h>
 #include "config.h"
 #include "cor_math.h"
 
 // =====================================================================
-//  hardware.cpp
+//  hardware.cpp - só liga, desliga, lê e escreve. Quem decide é maquina.cpp.
 // =====================================================================
 
 // --- Início ---
-void hardware_estado_seguro();  // 1ª linha do setup(): tudo desligado antes de qualquer coisa
-void hardware_iniciar();        // configura PWM, entradas, esteira, servos e AS7341
+void hardware_colocar_em_estado_seguro();  // 1ª coisa do setup(): tudo desligado
+void hardware_iniciar();                   // configura entradas, PWM, esteira, servos e sensor de cor
 
-// --- PWM: vibração (canal 1 ou 2) e motor CC, em % (0..100) ---
-bool vibracao_definir(uint8_t canal, uint8_t percentual);
-bool vibracao_definir_freq(uint8_t canal, uint32_t hz);
-uint8_t vibracao_percentual(uint8_t canal);
-uint32_t vibracao_freq(uint8_t canal);
-void motor_cc_definir(uint8_t percentual);
-void motor_cc_definir_freq(uint32_t hz);
-uint8_t motor_cc_percentual();
-uint32_t motor_cc_freq();
-void pwm_parar_todos();
+// --- Motores de vibração (número 1 ou 2) e motor CC reserva, potência em % (0 a 100) ---
+void vibracao_definir_potencia(uint8_t numero_motor, uint8_t potencia_percentual);
+uint8_t vibracao_potencia_atual(uint8_t numero_motor);
+void motor_cc_definir_potencia(uint8_t potencia_percentual);
+uint8_t motor_cc_potencia_atual();
+void desligar_todas_saidas_pwm();
 
-// --- LED de iluminação do AS7341 ---
-void led_iluminacao(bool ligado);
-bool led_iluminacao_ligado();
+// --- LED que ilumina a tampa ---
+void led_iluminacao_ligar(bool ligar);
+bool led_iluminacao_esta_ligado();
 
-// --- Entradas (já devolvem o significado: true = metal, true = tampa...) ---
-bool indutivo_bruto();        // uma leitura só
-bool metal_confirmado();      // INDUTIVO_LEITURAS leituras seguidas indicando metal
-bool ir_presente(uint8_t n);  // sensor IR n (1..4): true = vê uma tampa
-bool emergencia_ativa();      // leitura bruta do botão de emergência
-bool emergencia_estavel();    // com trava: dispara na hora, libera depois de 100 ms em LOW
-bool encoder_clk();
-bool encoder_dt();
-bool encoder_sw_apertado();
+// --- Entradas (já devolvem o SIGNIFICADO: true = tem metal, true = tem tampa...) ---
+bool sensor_indutivo_leitura_unica();      // uma leitura só (pode ter ruído)
+bool sensor_indutivo_confirma_metal();     // várias leituras seguidas, todas "metal"
+bool sensor_ir_ve_tampa(uint8_t numero_sensor);  // sensor IR 1 a 4
+bool botao_emergencia_leitura_unica();     // leitura direta do pino
+bool botao_emergencia_ativo();             // com trava: dispara na hora, libera devagar
+bool encoder_pino_clk();
+bool encoder_pino_dt();
+bool encoder_botao_apertado();
 
-// --- Servos (PCA9685): pulso em microssegundos (500..2500) ---
-bool servos_iniciar();  // false se o PCA9685 não responder
-bool servos_presente();
-bool servos_prontos();  // tenta iniciar de novo se ainda não respondeu
-bool servo_escrever_us(uint8_t canal, uint16_t us);
-bool servo_desligar(uint8_t canal);  // sem pulso: o servo fica solto
-void servos_desligar_todos();
-int servo_us_atual(uint8_t canal);  // -1 = sem pulso
-void servos_diagnostico(uint8_t canal);
+// --- Servos dos desviadores (placa PCA9685), pulso em microssegundos (500 a 2500) ---
+bool servos_estao_prontos();               // tenta iniciar a placa de novo se ela não respondeu
+bool servo_mover_para_pulso(uint8_t canal, uint16_t pulso_us);
+void servo_soltar(uint8_t canal);          // para de mandar pulso: o servo fica solto
+void servo_soltar_todos();
+int servo_pulso_atual(uint8_t canal);      // -1 = solto
 
-// --- Esteira (motor de passo; pulsos gerados por hardware, com rampa) ---
-bool esteira_iniciar();
-bool esteira_mover_micropassos(int32_t n);  // relativo; negativo = para trás
-bool esteira_mover_mm(float mm);
-bool esteira_mover_ate(int32_t posicao);  // absoluto, em micropassos
-bool esteira_girar();                     // anda sem parar para frente, na velocidade atual
-bool esteira_em_movimento();
-int32_t esteira_posicao();        // micropassos desde o boot
-void esteira_parar_suave();       // desacelera até parar
-void esteira_parar_emergencia();  // para NA HORA e solta o motor
-void esteira_habilitar(bool ligado);
-void esteira_definir_velocidade(uint32_t micropassos_por_s);
-void esteira_definir_aceleracao(uint32_t micropassos_por_s2);
-uint32_t esteira_velocidade();
-uint32_t esteira_aceleracao();
-void esteira_teste_manual(uint32_t n, bool sentido, uint32_t meio_periodo_us);
+// --- Esteira (motor de passo; os pulsos são gerados pelo hardware do ESP32, com rampa) ---
+bool esteira_andar_micropassos(int32_t quantidade_micropassos);  // negativo = para trás
+bool esteira_andar_milimetros(float milimetros);
+bool esteira_ir_para_posicao(int32_t posicao_micropassos);       // posição absoluta
+bool esteira_girar_sem_parar();          // anda para frente até mandar parar
+bool esteira_esta_andando();
+int32_t esteira_posicao_atual();         // micropassos andados desde que o ESP ligou
+void esteira_parar_com_rampa();          // desacelera e para
+void esteira_parar_imediatamente();      // para NA HORA e solta o motor (emergência)
+void esteira_energizar_motor(bool energizar);
+void esteira_definir_velocidade(uint32_t micropassos_por_segundo);
+uint32_t esteira_velocidade_atual();
 
 // --- Sensor de cor AS7341 ---
-struct LeituraCrua
+struct LeituraSensorCor
 {
-    uint16_t f[8];   // F1..F8 (415, 445, 480, 515, 555, 590, 630, 680 nm)
-    uint16_t clear;  // luz total
-    uint16_t nir;    // infravermelho próximo
-    bool saturada;   // algum canal visível perto do máximo
+    uint16_t canais_f1_a_f8[8];  // F1..F8 = 415, 445, 480, 515, 555, 590, 630 e 680 nm
+    uint16_t canal_clear;        // luz total (sem filtro de cor)
+    uint16_t canal_infravermelho;
+    bool saturou;                // algum canal chegou perto do máximo (luz demais)
 };
-bool sensor_cor_iniciar();
-bool sensor_cor_presente();
-bool sensor_cor_pronto();  // tenta iniciar de novo se ainda não respondeu
-bool sensor_cor_ler(LeituraCrua& L);
-bool sensor_cor_definir_ganho(uint8_t indice);  // 0..10 (0,5x .. 512x)
-uint8_t sensor_cor_ganho_indice();
-float sensor_cor_ganho_x();  // ganho como multiplicador (ex.: 64.0)
-float sensor_cor_tint_ms();  // tempo de integração de uma medição, em ms
+bool sensor_cor_esta_pronto();   // tenta iniciar de novo se não respondeu
+bool sensor_cor_fazer_leitura(LeituraSensorCor& leitura);
+bool sensor_cor_definir_ganho(uint8_t indice_ganho);  // 0 a 10 (0,5x a 512x)
+uint8_t sensor_cor_indice_ganho();
+float sensor_cor_ganho_multiplicador();  // ex.: índice 7 -> 64.0
+float sensor_cor_tempo_integracao_ms();
 
 // =====================================================================
 //  maquina.cpp
 // =====================================================================
 
-// --- Ajustes que o menu muda e que ficam salvos na memória (NVS) ---
-struct Ajustes
+// --- Ajustes que o menu muda e que ficam salvos na memória do ESP32 ---
+struct AjustesDaMaquina
 {
-    int32_t limiar_t_x10;                  // T × 10
-    int32_t vel_mm_s;                      // velocidade da esteira separando
-    int32_t vib_pct;                       // potência do alimentador (vibração 1 e 2)
-    int32_t ir_leitor_mm;                  // IR1 -> leitor
-    int32_t fim_mm;                        // leitor -> fim da esteira
-    int32_t dist_mm[NUM_DESVIADORES];      // leitor -> desviador de cada destino
-    int32_t us_repouso[NUM_DESVIADORES];   // pulso do servo com o desviador aberto (fora)
-    int32_t us_desvio[NUM_DESVIADORES];    // pulso do servo com o desviador atravessado
-    int32_t servo_canal[NUM_DESVIADORES];  // canal do PCA9685 (0..9) onde está o servo de cada destino
+    int32_t limiar_cor_T_vezes_10;          // T × 10 (60 = 6,0): quão parecida a tampa tem que ser
+    int32_t velocidade_esteira_mm_s;        // velocidade da esteira separando
+    int32_t potencia_vibracao_percentual;   // força do alimentador
+    int32_t distancia_ir1_ate_leitor_mm;    // do sensor IR1 até o centro do leitor de cor
+    int32_t distancia_leitor_ate_fim_mm;    // do leitor até o fim da esteira
+    int32_t raio_rolo_decimos_mm;           // raio do rolo da esteira (175 = 17,5 mm)
+    int32_t distancia_leitor_ate_desviador_mm[QUANTIDADE_DESVIADORES];
+    int32_t pulso_servo_repouso_us[QUANTIDADE_DESVIADORES];  // desviador fora da esteira
+    int32_t pulso_servo_desvio_us[QUANTIDADE_DESVIADORES];   // desviador atravessado
+    int32_t canal_servo_do_destino[QUANTIDADE_DESVIADORES];  // em qual canal do PCA9685 está o servo
 };
-extern Ajustes ajustes;
-void ajustes_padrao();
-bool ajustes_salvar();
-int servo_repetido();  // destino que usa o mesmo servo de outro (-1 = nenhum)
+extern AjustesDaMaquina ajustes;  // "extern" = a variável existe em maquina.cpp e todos podem usar
+void ajustes_restaurar_padrao();
+bool ajustes_salvar_na_memoria();
+int destino_com_servo_repetido();  // destino que usa o mesmo canal de outro (-1 = nenhum)
 
-void maquina_iniciar();  // carrega ajustes e calibrações da memória
-void maquina_loop();     // emergência + ciclo de separação (chamar sempre)
+// --- Conversão entre micropassos do motor e milímetros de esteira (usa o raio do rolo) ---
+float milimetros_por_micropasso();
+int32_t milimetros_para_micropassos(float milimetros);
+float micropassos_para_milimetros(int32_t micropassos);
+
+// --- Geral ---
+void maquina_iniciar();          // carrega ajustes e calibrações da memória
+void maquina_loop();             // emergência + ciclo da separação (chamar sem parar)
 bool maquina_em_emergencia();
-void maquina_parar_tudo();  // para esteira, PWM e a separação
+void maquina_parar_tudo();       // para esteira, vibração e separação
 
-// --- Medição de uma tampa (3 leituras -> mediana -> normaliza -> z) ---
-struct Medida
+// --- Medição de uma tampa (3 leituras -> mediana -> normaliza -> impressão digital) ---
+struct MedidaDaTampa
 {
-    uint16_t f[8];                 // contagens (mediana das 3 leituras)
-    float I[cormath::NUM_CANAIS];  // contagens normalizadas: I = C / (ganho × t_int)
-    float z[cormath::NUM_COMP];    // p1..p8 e ln B
-    float B;                       // brilho total
-    bool saturada;
+    uint16_t contagens_f1_a_f8[8];                                 // mediana das 3 leituras
+    float intensidades[cormath::QUANTIDADE_CANAIS];                // contagens normalizadas
+    float impressao_digital[cormath::TAMANHO_IMPRESSAO_DIGITAL];   // 8 proporções + ln(brilho)
+    float brilho_total;                                            // soma das intensidades (B)
+    bool saturou;
 };
-bool medir_tampa(Medida& m);
+bool medir_tampa_sob_sensor(MedidaDaTampa& medida);
 
 // --- Calibração das cores ---
-bool cor_calibrada(int cor);
-const cormath::Modelo& modelo_da_cor(int cor);
-void calibracao_comecar(int cor);
-int calibracao_amostras();                  // quantas já foram medidas
-bool calibracao_medir(char* msg, int tam);  // mede uma amostra; true quando a cor foi salva
-void calibracao_apagar(int cor);
+bool cor_esta_calibrada(int numero_cor);
+void calibracao_comecar(int numero_cor);
+int calibracao_amostras_ja_medidas();
+bool calibracao_medir_uma_amostra(char* mensagem_para_tela, int tamanho_mensagem);  // true = cor salva
+void calibracao_apagar_cor(int numero_cor);
 
-// --- Classificação ---
-struct Resultado
+// --- Classificação de uma tampa ---
+struct ResultadoDaTampa
 {
-    int destino;  // DEST_METAL, DESTINO_DA_COR(c) ou DEST_INDEFINIDA
-    bool metal;
-    bool leitura_ok;
+    int destino;                 // DESTINO_METAL, DESTINO_DA_COR(c) ou DESTINO_INDEFINIDA
+    bool tem_metal;
+    bool leitura_ok;             // false = o sensor de cor falhou
     cormath::Decisao decisao;
-    float dist[NUM_CORES];  // distância D até cada cor (-1 = não calibrada)
-    Medida medida;
-    uint32_t ciclo_ms;  // tempo do IR1 até a decisão
+    float distancia_ate_cada_cor[QUANTIDADE_CORES];  // -1 = cor não calibrada
+    MedidaDaTampa medida;
+    uint32_t tempo_do_ciclo_ms;  // do IR1 ver a tampa até a decisão
 };
-bool classificar_tampa(Resultado& r);  // mede e decide (não mexe na esteira)
-const char* motivo_texto(int motivo);
+bool classificar_tampa_sob_sensor(ResultadoDaTampa& resultado);  // mede e decide (não mexe na esteira)
+const char* texto_do_motivo(int motivo);
 
 // --- Separação ---
 void separacao_iniciar();
 void separacao_parar();
-bool separacao_rodando();
-const char* separacao_estado_texto();
+bool separacao_esta_rodando();
+const char* separacao_texto_do_estado();
 int separacao_tampas_na_esteira();
-const Resultado& ultima_tampa();
+const ResultadoDaTampa& ultima_tampa_lida();
 bool existe_ultima_tampa();
 
-// --- Contagem (relatório) ---
-uint32_t contagem(int destino);
+// --- Contagem para o relatório ---
+uint32_t contagem_do_destino(int destino);
 uint32_t contagem_total();
-uint32_t ciclo_medio_ms();
-uint32_t separacao_tempo_ms();  // tempo total com a separação rodando (para a vazão)
+uint32_t tempo_medio_do_ciclo_ms();
+uint32_t tempo_total_separando_ms();  // soma do tempo com a separação rodando (para a vazão)
 void contagem_zerar();
-void relatorio_imprimir();  // relatório no Serial
+void relatorio_imprimir_no_serial();
 
 // =====================================================================
 //  interface.cpp
@@ -171,21 +176,22 @@ void interface_loop();
 // =====================================================================
 void rede_iniciar();
 void rede_loop();
-void rede_ligar(bool ligar);
-bool rede_ligada();
-int rede_clientes();             // aparelhos conectados na rede do ESP
-const char* rede_email_atual();  // "" se nenhum foi escolhido
-const char* rede_internet_nome();   // Wi-Fi com internet salvo pela página ("" = nenhum)
-const char* rede_internet_senha();
+void rede_ligar_wifi_do_esp(bool ligar);
+bool rede_wifi_do_esp_ligado();
+int rede_aparelhos_conectados();
+const char* rede_email_escolhido();       // "" se nenhum foi escolhido
+const char* rede_wifi_internet_nome();    // Wi-Fi com internet salvo pela página ("" = nenhum)
+const char* rede_wifi_internet_senha();
 
 // =====================================================================
-//  email.cpp (tarefa do FreeRTOS no núcleo 0)
+//  relatorio_nuvem.cpp (roda numa tarefa separada, no núcleo 0 do ESP32)
 // =====================================================================
-void email_iniciar();
-bool email_enviar_relatorio();  // monta a sessão em JSON e pede o envio (false se já está enviando)
-bool email_ocupado();
-void email_contagem_zerada();  // a contagem foi zerada: o que já foi enviado volta a 0
-const char* email_situacao();  // "Enviado!", "Erro: login"...
+void relatorio_nuvem_iniciar();
+bool relatorio_nuvem_enviar_sessao();          // false se não deu para pedir o envio
+void relatorio_nuvem_avisar_email_mudou();     // grava o novo e-mail no Firebase no próximo contato
+bool relatorio_nuvem_esta_ocupado();
+void relatorio_nuvem_contagem_foi_zerada();
+const char* relatorio_nuvem_situacao();        // "Enviado!", "Erro: permissao"...
 
 // =====================================================================
 //  bancada.cpp

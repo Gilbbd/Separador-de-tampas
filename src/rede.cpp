@@ -1,129 +1,116 @@
 // =====================================================================
-//  rede.cpp - Wi-Fi do ESP32 (ponto de acesso) e página de configuração
-//  Rede WIFI_NOME / WIFI_SENHA, página em 192.168.4.1 (portal cativo):
-//  e-mail do relatório, rede com internet e envio do relatório.
+//  rede.cpp - Wi-Fi do ESP32 e a página de configuração
+//
+//  O ESP32 cria a própria rede (WIFI_DO_ESP_NOME / WIFI_DO_ESP_SENHA).
+//  Conectando o celular nela, a página abre sozinha (portal cativo) ou
+//  pelo endereço 192.168.4.1. Na página dá para:
+//    - escolher o e-mail que recebe o relatório (vai para o Firebase);
+//    - ver a contagem atual e mandar o relatório para a nuvem;
+//    - salvar o Wi-Fi com internet que o ESP usa para enviar.
 // =====================================================================
 #include "projeto.h"
 #include <WiFi.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <Preferences.h>
+#include <WebServer.h>    // servidor de páginas (HTTP)
+#include <DNSServer.h>    // faz qualquer endereço digitado abrir a nossa página
+#include <Preferences.h>  // memória permanente
 
-static WebServer servidor(80);
-static DNSServer dns;
-static Preferences memoria;
-static bool ligada = false;
-static String mensagem;  // aviso mostrado uma vez no topo da página
+static WebServer servidor_web(80);  // porta 80 = porta padrão das páginas
+static DNSServer servidor_dns;
+static Preferences memoria_permanente;
+static bool wifi_do_esp_ligado = false;
+static String mensagem_no_topo;  // aviso mostrado uma vez no topo da página
 
 // =====================================================================
-//  1) LISTA DE E-MAILS (salva na NVS, espaço "rede")
+//  1) LISTA DE E-MAILS (salva na memória, "pasta" "rede")
 //  O mais recente fica na posição 0. Com a lista cheia, o mais antigo sai.
 // =====================================================================
-static char emails[EMAILS_MAX][EMAIL_TAM_MAX];
-static int n_emails = 0;
-static int escolhido = -1;  // índice do e-mail escolhido (-1 = nenhum)
+static char lista_emails[QUANTIDADE_MAXIMA_EMAILS][TAMANHO_MAXIMO_EMAIL];
+static int quantidade_emails = 0;
+static int indice_email_escolhido = -1;  // -1 = nenhum escolhido
 
-static void chave_email(int i, char* chave)
+// Nome de cada e-mail na memória: "e0", "e1"...
+static void montar_nome_na_memoria(int indice, char* nome_saida)
 {
-    snprintf(chave, 8, "e%d", i);  // "e0", "e1"...
+    snprintf(nome_saida, 8, "e%d", indice);
 }
 
-static void emails_carregar()
+static void emails_carregar_da_memoria()
 {
-    char chave[8];
-    memoria.begin("rede", true);
-    n_emails = memoria.getInt("n", 0);
-    if (n_emails < 0 || n_emails > EMAILS_MAX)
+    char nome_na_memoria[8];
+    memoria_permanente.begin("rede", true);  // true = só leitura
+    quantidade_emails = memoria_permanente.getInt("n", 0);
+    if (quantidade_emails < 0 || quantidade_emails > QUANTIDADE_MAXIMA_EMAILS)
     {
-        n_emails = 0;
+        quantidade_emails = 0;  // valor estranho na memória: começa vazio
     }
-    for (int i = 0; i < n_emails; i++)
+    for (int i = 0; i < quantidade_emails; i++)
     {
-        chave_email(i, chave);
-        memoria.getString(chave, emails[i], EMAIL_TAM_MAX);
+        montar_nome_na_memoria(i, nome_na_memoria);
+        memoria_permanente.getString(nome_na_memoria, lista_emails[i], TAMANHO_MAXIMO_EMAIL);
     }
-    escolhido = memoria.getInt("sel", -1);
-    memoria.end();
-    if (escolhido >= n_emails)
+    indice_email_escolhido = memoria_permanente.getInt("sel", -1);
+    memoria_permanente.end();
+    if (indice_email_escolhido >= quantidade_emails)
     {
-        escolhido = -1;
+        indice_email_escolhido = -1;
     }
 }
 
-static void emails_salvar()
+static void emails_salvar_na_memoria()
 {
-    char chave[8];
-    memoria.begin("rede", false);
-    memoria.putInt("n", n_emails);
-    for (int i = 0; i < n_emails; i++)
+    char nome_na_memoria[8];
+    memoria_permanente.begin("rede", false);
+    memoria_permanente.putInt("n", quantidade_emails);
+    for (int i = 0; i < quantidade_emails; i++)
     {
-        chave_email(i, chave);
-        memoria.putString(chave, emails[i]);
+        montar_nome_na_memoria(i, nome_na_memoria);
+        memoria_permanente.putString(nome_na_memoria, lista_emails[i]);
     }
-    memoria.putInt("sel", escolhido);
-    memoria.end();
+    memoria_permanente.putInt("sel", indice_email_escolhido);
+    memoria_permanente.end();
 }
 
-// =====================================================================
-//  1b) WI-FI COM INTERNET (salvo na NVS, espaço "rede", chaves "wn" e "ws")
-// =====================================================================
-static char inet_nome[33];   // nome da rede (SSID): até 32 letras
-static char inet_senha[65];  // senha: até 64 letras
-
-static void internet_carregar()
+// Escolhe o e-mail da posição 'indice', salva e avisa o relatório para gravar no Firebase
+static void escolher_email(int indice)
 {
-    memoria.begin("rede", true);
-    memoria.getString("wn", inet_nome, sizeof(inet_nome));
-    memoria.getString("ws", inet_senha, sizeof(inet_senha));
-    memoria.end();
+    indice_email_escolhido = indice;
+    emails_salvar_na_memoria();
+    relatorio_nuvem_avisar_email_mudou();
 }
 
-static void internet_salvar(const String& nome, const String& senha)
+const char* rede_email_escolhido()
 {
-    strncpy(inet_nome, nome.c_str(), sizeof(inet_nome) - 1);
-    strncpy(inet_senha, senha.c_str(), sizeof(inet_senha) - 1);
-    memoria.begin("rede", false);
-    memoria.putString("wn", inet_nome);
-    memoria.putString("ws", inet_senha);
-    memoria.end();
+    if (indice_email_escolhido >= 0 && indice_email_escolhido < quantidade_emails)
+    {
+        return lista_emails[indice_email_escolhido];
+    }
+    return "";
 }
 
-const char* rede_internet_nome()
+// Validação simples: um só @ que não está na ponta, um ponto depois do @
+// e nenhum espaço ou caractere que quebre a página ou o JSON.
+static bool email_parece_valido(const String& email)
 {
-    return inet_nome;
-}
-
-const char* rede_internet_senha()
-{
-    return inet_senha;
-}
-
-const char* rede_email_atual()
-{
-    return (escolhido >= 0 && escolhido < n_emails) ? emails[escolhido] : "";
-}
-
-// Validação simples: tem um @ que não está na ponta, um ponto depois do @,
-// e nenhum espaço ou caractere que quebre a página.
-static bool email_valido(const String& e)
-{
-    if (e.length() < 6 || e.length() >= EMAIL_TAM_MAX)
+    if (email.length() < 6 || email.length() >= TAMANHO_MAXIMO_EMAIL)
     {
         return false;
     }
-    const int arroba = e.indexOf('@');
-    if (arroba <= 0 || arroba != e.lastIndexOf('@') || arroba == (int)e.length() - 1)
+    const int posicao_arroba = email.indexOf('@');
+    const bool arroba_ok = posicao_arroba > 0 && posicao_arroba == email.lastIndexOf('@') &&
+                           posicao_arroba != (int)email.length() - 1;
+    if (!arroba_ok)
     {
         return false;
     }
-    if (e.indexOf('.', arroba) < arroba + 2 || e.endsWith("."))
+    if (email.indexOf('.', posicao_arroba) < posicao_arroba + 2 || email.endsWith("."))
     {
-        return false;
+        return false;  // precisa de "algo.algo" depois do @
     }
-    for (unsigned i = 0; i < e.length(); i++)
+    for (unsigned i = 0; i < email.length(); i++)
     {
-        const char c = e[i];
-        if (c <= ' ' || c == '<' || c == '>' || c == '"' || c == '\'' || c == '&')
+        const char letra = email[i];
+        if (letra <= ' ' || letra == '<' || letra == '>' || letra == '"' || letra == '\'' || letra == '&' ||
+            letra == '\\')
         {
             return false;
         }
@@ -132,88 +119,121 @@ static bool email_valido(const String& e)
 }
 
 // Põe o e-mail no topo da lista e escolhe ele (se já existia, só escolhe)
-static void email_adicionar(const String& e)
+static void email_adicionar(const String& email)
 {
-    for (int i = 0; i < n_emails; i++)
+    for (int i = 0; i < quantidade_emails; i++)
     {
-        if (e.equalsIgnoreCase(emails[i]))
+        if (email.equalsIgnoreCase(lista_emails[i]))
         {
-            escolhido = i;
-            emails_salvar();
+            escolher_email(i);  // já estava na lista
             return;
         }
     }
-    if (n_emails == EMAILS_MAX)
+    if (quantidade_emails == QUANTIDADE_MAXIMA_EMAILS)
     {
-        n_emails--;  // lista cheia: descarta o mais antigo (o último)
+        quantidade_emails--;  // lista cheia: descarta o mais antigo (o último)
     }
-    for (int i = n_emails; i > 0; i--)
+    for (int i = quantidade_emails; i > 0; i--)
     {
-        memcpy(emails[i], emails[i - 1], EMAIL_TAM_MAX);  // empurra todos uma posição
+        memcpy(lista_emails[i], lista_emails[i - 1], TAMANHO_MAXIMO_EMAIL);  // empurra todos uma posição
     }
-    snprintf(emails[0], EMAIL_TAM_MAX, "%s", e.c_str());
-    n_emails++;
-    escolhido = 0;
-    emails_salvar();
+    snprintf(lista_emails[0], TAMANHO_MAXIMO_EMAIL, "%s", email.c_str());
+    quantidade_emails++;
+    escolher_email(0);
 }
 
-static void email_apagar(int i)
+static void email_apagar(int indice)
 {
-    if (i < 0 || i >= n_emails)
+    if (indice < 0 || indice >= quantidade_emails)
     {
         return;
     }
-    for (int k = i; k < n_emails - 1; k++)
+    for (int i = indice; i < quantidade_emails - 1; i++)
     {
-        memcpy(emails[k], emails[k + 1], EMAIL_TAM_MAX);
+        memcpy(lista_emails[i], lista_emails[i + 1], TAMANHO_MAXIMO_EMAIL);  // os de baixo sobem
     }
-    n_emails--;
-    if (escolhido == i)
+    quantidade_emails--;
+    if (indice_email_escolhido == indice)
     {
-        escolhido = -1;  // apagou o escolhido: fica sem nenhum
+        indice_email_escolhido = -1;  // apagou o escolhido: fica sem nenhum
     }
-    else if (escolhido > i)
+    else if (indice_email_escolhido > indice)
     {
-        escolhido--;  // os de baixo subiram uma posição
+        indice_email_escolhido--;  // o escolhido subiu uma posição
     }
-    emails_salvar();
+    emails_salvar_na_memoria();
 }
 
 // =====================================================================
-//  2) PÁGINAS
+//  2) WI-FI COM INTERNET (salvo na memória, "pasta" "rede")
+// =====================================================================
+static char wifi_internet_nome[33];   // nome da rede: até 32 letras
+static char wifi_internet_senha[65];  // senha: até 64 letras
+
+static void wifi_internet_carregar_da_memoria()
+{
+    memoria_permanente.begin("rede", true);
+    memoria_permanente.getString("wn", wifi_internet_nome, sizeof(wifi_internet_nome));
+    memoria_permanente.getString("ws", wifi_internet_senha, sizeof(wifi_internet_senha));
+    memoria_permanente.end();
+}
+
+static void wifi_internet_salvar(const String& nome, const String& senha)
+{
+    snprintf(wifi_internet_nome, sizeof(wifi_internet_nome), "%s", nome.c_str());
+    snprintf(wifi_internet_senha, sizeof(wifi_internet_senha), "%s", senha.c_str());
+    memoria_permanente.begin("rede", false);
+    memoria_permanente.putString("wn", wifi_internet_nome);
+    memoria_permanente.putString("ws", wifi_internet_senha);
+    memoria_permanente.end();
+}
+
+const char* rede_wifi_internet_nome()
+{
+    return wifi_internet_nome;
+}
+
+const char* rede_wifi_internet_senha()
+{
+    return wifi_internet_senha;
+}
+
+// =====================================================================
+//  3) PÁGINA
 // =====================================================================
 
 // Troca os caracteres especiais do HTML, para um texto nunca "quebrar" a página
-static String escapar(const char* s)
+static String proteger_para_html(const char* texto)
 {
-    String r;
-    for (; *s; s++)
+    String resultado;
+    for (; *texto; texto++)
     {
-        switch (*s)
+        switch (*texto)
         {
             case '&':
-                r += "&amp;";
+                resultado += "&amp;";
                 break;
             case '<':
-                r += "&lt;";
+                resultado += "&lt;";
                 break;
             case '>':
-                r += "&gt;";
+                resultado += "&gt;";
                 break;
             case '"':
-                r += "&quot;";
+                resultado += "&quot;";
                 break;
             case '\'':
-                r += "&#39;";
+                resultado += "&#39;";
                 break;
             default:
-                r += *s;
+                resultado += *texto;
         }
     }
-    return r;
+    return resultado;
 }
 
-static const char ESTILO[] =
+// Aparência da página (CSS)
+static const char ESTILO_DA_PAGINA[] =
     "<style>body{font-family:sans-serif;max-width:520px;margin:auto;padding:12px;background:#f4f6f8}"
     "h1{font-size:1.4em}h2{font-size:1.1em;margin-top:1.4em}"
     ".caixa{background:#fff;border-radius:8px;padding:12px;box-shadow:0 1px 3px #0002}"
@@ -222,221 +242,222 @@ static const char ESTILO[] =
     ".msg{background:#e3f6e5;padding:8px;border-radius:6px}table{border-collapse:collapse;width:100%}"
     "td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}td.n{text-align:right}</style>";
 
-static void pagina_inicial()
+static void mostrar_pagina_inicial()
 {
-    String h;
-    h.reserve(4000);
-    h += "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
-         "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Separadora TCC</title>";
-    h += ESTILO;
-    h += "</head><body><h1>Separadora de tampas</h1>";
-    if (mensagem.length())
+    String html;
+    html.reserve(4000);  // reserva memória de uma vez (mais rápido que ir aumentando)
+    html += "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Separadora TCC</title>";
+    html += ESTILO_DA_PAGINA;
+    html += "</head><body><h1>Separadora de tampas</h1>";
+    if (mensagem_no_topo.length())
     {
-        h += "<p class='msg'>" + mensagem + "</p>";
-        mensagem = "";
+        html += "<p class='msg'>" + mensagem_no_topo + "</p>";
+        mensagem_no_topo = "";  // mostra uma vez só
     }
 
-    // --- E-mail do relatório ---
-    h += "<h2>E-mail do relat&oacute;rio</h2><div class='caixa'><form method='post' action='/email'>";
-    if (n_emails == 0)
+    // --- Caixa 1: e-mail do relatório ---
+    html += "<h2>E-mail que recebe o relat&oacute;rio</h2><div class='caixa'><form method='post' action='/email'>";
+    if (quantidade_emails == 0)
     {
-        h += "<p>Nenhum e-mail salvo ainda.</p>";
+        html += "<p>Nenhum e-mail salvo ainda.</p>";
     }
-    for (int i = 0; i < n_emails; i++)
+    for (int i = 0; i < quantidade_emails; i++)
     {
-        h += "<label><input type='radio' name='sel' value='" + String(i) + "'";
-        h += (i == escolhido) ? " checked>" : ">";
-        h += " " + escapar(emails[i]);
-        h += "<button class='apagar' name='apagar' value='" + String(i) +
-             "' formnovalidate>apagar</button></label>";
+        html += "<label><input type='radio' name='sel' value='" + String(i) + "'";
+        html += (i == indice_email_escolhido) ? " checked>" : ">";
+        html += " " + proteger_para_html(lista_emails[i]);
+        html += "<button class='apagar' name='apagar' value='" + String(i) + "' formnovalidate>apagar</button></label>";
     }
-    h += "<label>Novo e-mail:<input type='email' name='novo' maxlength='" + String(EMAIL_TAM_MAX - 1) +
-         "' placeholder='nome@exemplo.com'></label>";
-    h += "<button type='submit'>Salvar escolha</button></form></div>";
+    html += "<label>Novo e-mail:<input type='email' name='novo' maxlength='" + String(TAMANHO_MAXIMO_EMAIL - 1) +
+            "' placeholder='nome@exemplo.com'></label>";
+    html += "<button type='submit'>Salvar escolha</button></form>";
+    html += "<p><small>O e-mail escolhido &eacute; gravado no banco de dados (Firebase).</small></p></div>";
 
-    // --- Relatório atual ---
+    // --- Caixa 2: contagem atual e botão de envio ---
     const uint32_t total = contagem_total();
-    h += "<h2>Relat&oacute;rio atual</h2><div "
-         "class='caixa'><table><tr><th>Destino</th><th>Tampas</th><th>%</th></tr>";
-    for (int k = 0; k < NUM_DESTINOS; k++)
+    html += "<h2>Contagem atual</h2><div class='caixa'><table><tr><th>Destino</th><th>Tampas</th><th>%</th></tr>";
+    for (int destino = 0; destino < QUANTIDADE_DESTINOS; destino++)
     {
-        const float pct = total ? 100.0f * contagem(k) / total : 0.0f;
-        h += "<tr><td>" + escapar(NOMES_DESTINO[k]) + "</td><td class='n'>" + String(contagem(k)) +
-             "</td><td class='n'>" + String(pct, 1) + "</td></tr>";
+        const float porcentagem = total ? 100.0f * contagem_do_destino(destino) / total : 0.0f;
+        html += "<tr><td>" + proteger_para_html(NOME_DO_DESTINO[destino]) + "</td><td class='n'>" +
+                String(contagem_do_destino(destino)) + "</td><td class='n'>" + String(porcentagem, 1) + "</td></tr>";
     }
-    h += "<tr><th>Total</th><th class='n'>" + String(total) + "</th><th></th></tr></table>";
-    h += "<p>Ciclo m&eacute;dio: " + String(ciclo_medio_ms()) + " ms</p>";
-    h += "<p><a href='/'>Atualizar</a></p>";
-    h += "<form method='post' action='/enviar'><button type='submit'>Enviar dados para a nuvem agora</button>"
-         "</form><p>Envio: " + escapar(email_situacao()) + "</p></div>";
+    html += "<tr><th>Total</th><th class='n'>" + String(total) + "</th><th></th></tr></table>";
+    html += "<p>Ciclo m&eacute;dio: " + String(tempo_medio_do_ciclo_ms()) + " ms</p>";
+    html += "<p><a href='/'>Atualizar</a></p>";
+    html += "<form method='post' action='/enviar'><button type='submit'>Enviar relat&oacute;rio agora</button></form>";
+    html += "<p>Situa&ccedil;&atilde;o: " + proteger_para_html(relatorio_nuvem_situacao()) + "</p></div>";
 
-    // --- Wi-Fi com internet (lista das redes por perto) ---
-    // A busca é "em segundo plano" (não trava a máquina): na 1ª vez a lista
-    // ainda está vazia; toque em Atualizar depois de alguns segundos.
-    h += "<h2>Wi-Fi com internet</h2><div class='caixa'>";
-    h += "<p>Salvo: <b>" + (inet_nome[0] ? escapar(inet_nome) : String("(nenhum)")) + "</b></p>";
-    const int n = WiFi.scanComplete();
-    if (n == WIFI_SCAN_FAILED)
+    // --- Caixa 3: Wi-Fi com internet ---
+    // A busca de redes roda "em segundo plano" (não trava a máquina): na 1ª vez
+    // a lista ainda está vazia; toque em Atualizar depois de alguns segundos.
+    html += "<h2>Wi-Fi com internet</h2><div class='caixa'>";
+    html += "<p>Salvo: <b>" + (wifi_internet_nome[0] ? proteger_para_html(wifi_internet_nome) : String("(nenhum)")) +
+            "</b></p>";
+    const int redes_encontradas = WiFi.scanComplete();
+    if (redes_encontradas == WIFI_SCAN_FAILED)
     {
-        WiFi.scanNetworks(true);  // true = não espera
+        WiFi.scanNetworks(true);  // true = começa a procurar e não espera
     }
-    h += "<form method='post' action='/wifi'><label>Rede:<input name='wn' list='redes' maxlength='32' "
-         "placeholder='escolha ou digite'></label><datalist id='redes'>";
-    for (int i = 0; i < n; i++)
+    html += "<form method='post' action='/wifi'><label>Rede:<input name='wn' list='redes' maxlength='32' "
+            "placeholder='escolha ou digite'></label><datalist id='redes'>";
+    for (int i = 0; i < redes_encontradas; i++)
     {
-        h += "<option value='" + escapar(WiFi.SSID(i).c_str()) + "'>";
+        html += "<option value='" + proteger_para_html(WiFi.SSID(i).c_str()) + "'>";
     }
-    h += "</datalist>";
-    h += (n == WIFI_SCAN_RUNNING || n == WIFI_SCAN_FAILED) ? "<p><small>Procurando redes... toque em Atualizar.</small></p>"
-                                                           : "<p><small><a href='/procurar'>Procurar de novo</a></small></p>";
-    h += "<label>Senha:<input type='password' name='ws' maxlength='64'></label>"
-         "<button type='submit'>Salvar Wi-Fi</button></form></div></body></html>";
-    servidor.send(200, "text/html; charset=utf-8", h);
+    html += "</datalist>";
+    const bool ainda_procurando = (redes_encontradas == WIFI_SCAN_RUNNING || redes_encontradas == WIFI_SCAN_FAILED);
+    html += ainda_procurando ? "<p><small>Procurando redes... toque em Atualizar.</small></p>"
+                             : "<p><small><a href='/procurar'>Procurar de novo</a></small></p>";
+    html += "<label>Senha:<input type='password' name='ws' maxlength='64'></label>"
+            "<button type='submit'>Salvar Wi-Fi</button></form></div></body></html>";
+    servidor_web.send(200, "text/html; charset=utf-8", html);
 }
 
-static void voltar_para_inicio()
+// Depois de receber um formulário, manda o navegador voltar para a página inicial
+// (código 303). Assim, atualizar a página não reenvia o formulário.
+static void voltar_para_pagina_inicial()
 {
-    servidor.sendHeader("Location", "/");
-    servidor.send(303);
+    servidor_web.sendHeader("Location", "/");
+    servidor_web.send(303);
 }
 
-static void tratar_wifi()
+static void receber_formulario_wifi()
 {
-    String nome = servidor.arg("wn");
-    nome.trim();
+    String nome = servidor_web.arg("wn");
+    nome.trim();  // tira espaços das pontas
     if (nome.length() > 0)
     {
-        internet_salvar(nome, servidor.arg("ws"));
-        mensagem = "Wi-Fi salvo: " + escapar(inet_nome);
+        wifi_internet_salvar(nome, servidor_web.arg("ws"));
+        mensagem_no_topo = "Wi-Fi salvo: " + proteger_para_html(wifi_internet_nome);
     }
-    voltar_para_inicio();
+    voltar_para_pagina_inicial();
 }
 
-static void tratar_enviar()
+static void receber_pedido_de_envio()
 {
-    if (email_enviar_relatorio())
+    if (relatorio_nuvem_enviar_sessao())
     {
-        mensagem = "Enviando o relat&oacute;rio... toque em Atualizar.";
+        mensagem_no_topo = "Enviando o relat&oacute;rio... toque em Atualizar.";
     }
     else
     {
-        mensagem = String("N&atilde;o enviou: ") + escapar(email_situacao());
+        mensagem_no_topo = String("N&atilde;o enviou: ") + proteger_para_html(relatorio_nuvem_situacao());
     }
-    voltar_para_inicio();
+    voltar_para_pagina_inicial();
 }
 
-static void tratar_procurar()
+static void receber_pedido_procurar_redes()
 {
-    WiFi.scanDelete();
-    WiFi.scanNetworks(true);
-    voltar_para_inicio();
+    WiFi.scanDelete();         // apaga a lista antiga
+    WiFi.scanNetworks(true);   // procura de novo, sem esperar
+    voltar_para_pagina_inicial();
 }
 
-// Recebe o formulário: apagar um e-mail, cadastrar um novo ou escolher um salvo
-static void tratar_formulario()
+// Formulário do e-mail: apagar um, cadastrar um novo ou escolher um da lista
+static void receber_formulario_email()
 {
-    if (servidor.hasArg("apagar"))
+    if (servidor_web.hasArg("apagar"))
     {
-        email_apagar(servidor.arg("apagar").toInt());
-        mensagem = "E-mail apagado.";
+        email_apagar(servidor_web.arg("apagar").toInt());
+        mensagem_no_topo = "E-mail apagado.";
     }
     else
     {
-        String novo = servidor.arg("novo");
-        novo.trim();
-        if (novo.length() > 0)
+        String email_novo = servidor_web.arg("novo");
+        email_novo.trim();
+        if (email_novo.length() > 0)
         {
-            if (email_valido(novo))
+            if (email_parece_valido(email_novo))
             {
-                email_adicionar(novo);
-                mensagem = "Novo e-mail salvo e escolhido.";
+                email_adicionar(email_novo);
+                mensagem_no_topo = "Novo e-mail salvo e escolhido.";
             }
             else
             {
-                mensagem = "E-mail inv&aacute;lido. Confira e tente de novo.";
+                mensagem_no_topo = "E-mail inv&aacute;lido. Confira e tente de novo.";
             }
         }
-        else if (servidor.hasArg("sel"))
+        else if (servidor_web.hasArg("sel"))
         {
-            const int i = servidor.arg("sel").toInt();
-            if (i >= 0 && i < n_emails)
+            const int indice = servidor_web.arg("sel").toInt();
+            if (indice >= 0 && indice < quantidade_emails)
             {
-                escolhido = i;
-                emails_salvar();
-                mensagem = "E-mail escolhido.";
+                escolher_email(indice);
+                mensagem_no_topo = "E-mail escolhido.";
             }
         }
     }
-    // Depois de um POST, manda o navegador abrir a página de novo (evita reenviar o formulário)
-    servidor.sendHeader("Location", "/");
-    servidor.send(303);
+    voltar_para_pagina_inicial();
 }
 
-// Qualquer outro endereço (testes de internet do celular) vai para a página inicial
-static void redirecionar()
+// Qualquer outro endereço (o celular testando a internet, por exemplo) vai para a nossa página
+static void redirecionar_para_pagina()
 {
-    servidor.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
-    servidor.send(302, "text/plain", "");
+    servidor_web.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
+    servidor_web.send(302, "text/plain", "");
 }
 
 // =====================================================================
-//  3) LIGAR, DESLIGAR E LOOP
+//  4) LIGAR, DESLIGAR E LOOP
 // =====================================================================
-void rede_ligar(bool ligar)
+void rede_ligar_wifi_do_esp(bool ligar)
 {
-    if (ligar == ligada)
+    if (ligar == wifi_do_esp_ligado)
     {
-        return;
+        return;  // já está do jeito pedido
     }
     if (ligar)
     {
-        WiFi.mode(WIFI_AP_STA);  // AP = a rede do ESP; STA = para procurar redes e enviar o e-mail
-        WiFi.softAP(WIFI_NOME, WIFI_SENHA);
-        dns.start(53, "*", WiFi.softAPIP());  // porta 53 = DNS; "*" = qualquer nome
-        servidor.begin();
-        Serial.printf("Wi-Fi ligado: rede '%s', pagina em http://%s\n", WIFI_NOME,
+        WiFi.mode(WIFI_AP_STA);  // AP = rede do ESP; STA = para procurar redes e enviar o relatório
+        WiFi.softAP(WIFI_DO_ESP_NOME, WIFI_DO_ESP_SENHA);
+        servidor_dns.start(53, "*", WiFi.softAPIP());  // porta 53 = DNS; "*" = qualquer nome vai para o ESP
+        servidor_web.begin();
+        Serial.printf("Wi-Fi do ESP ligado: rede '%s', pagina em http://%s\n", WIFI_DO_ESP_NOME,
                       WiFi.softAPIP().toString().c_str());
     }
     else
     {
-        dns.stop();
-        servidor.stop();
+        servidor_dns.stop();
+        servidor_web.stop();
         WiFi.softAPdisconnect(true);
         WiFi.mode(WIFI_OFF);
-        Serial.println("Wi-Fi desligado.");
+        Serial.println("Wi-Fi do ESP desligado.");
     }
-    ligada = ligar;
+    wifi_do_esp_ligado = ligar;
 }
 
-bool rede_ligada()
+bool rede_wifi_do_esp_ligado()
 {
-    return ligada;
+    return wifi_do_esp_ligado;
 }
 
-int rede_clientes()
+int rede_aparelhos_conectados()
 {
-    return ligada ? WiFi.softAPgetStationNum() : 0;
+    return wifi_do_esp_ligado ? WiFi.softAPgetStationNum() : 0;
 }
 
 void rede_iniciar()
 {
-    emails_carregar();
-    internet_carregar();
-    servidor.on("/", HTTP_GET, pagina_inicial);
-    servidor.on("/email", HTTP_POST, tratar_formulario);
-    servidor.on("/wifi", HTTP_POST, tratar_wifi);
-    servidor.on("/enviar", HTTP_POST, tratar_enviar);
-    servidor.on("/procurar", HTTP_GET, tratar_procurar);
-    servidor.onNotFound(redirecionar);
-    rede_ligar(WIFI_LIGADO_NO_BOOT != 0);
+    emails_carregar_da_memoria();
+    wifi_internet_carregar_da_memoria();
+    // Diz ao servidor qual função responde cada endereço
+    servidor_web.on("/", HTTP_GET, mostrar_pagina_inicial);
+    servidor_web.on("/email", HTTP_POST, receber_formulario_email);
+    servidor_web.on("/wifi", HTTP_POST, receber_formulario_wifi);
+    servidor_web.on("/enviar", HTTP_POST, receber_pedido_de_envio);
+    servidor_web.on("/procurar", HTTP_GET, receber_pedido_procurar_redes);
+    servidor_web.onNotFound(redirecionar_para_pagina);
+    rede_ligar_wifi_do_esp(WIFI_DO_ESP_LIGA_NO_BOOT != 0);
 }
 
 void rede_loop()
 {
-    if (!ligada)
+    if (!wifi_do_esp_ligado)
     {
         return;
     }
-    dns.processNextRequest();
-    servidor.handleClient();
+    servidor_dns.processNextRequest();  // responde pedidos de DNS
+    servidor_web.handleClient();        // responde pedidos de página
 }

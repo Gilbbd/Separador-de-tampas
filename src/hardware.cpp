@@ -1,684 +1,546 @@
 // =====================================================================
-//  hardware.cpp - PWM, entradas, servos, esteira e sensor de cor
-//  (só liga, desliga, lê e escreve; quem decide é o maquina.cpp)
+//  hardware.cpp - conversa com as peças da máquina
+//  Aqui só se liga, desliga, lê e escreve. Quem DECIDE o que fazer é o
+//  maquina.cpp. Seções:
+//    1) estado seguro e início      4) servos (PCA9685)
+//    2) PWM dos motores e LED       5) esteira (motor de passo + TB6600)
+//    3) entradas (sensores/botões)  6) sensor de cor AS7341
 // =====================================================================
 #include "projeto.h"
-#include <Wire.h>
-#include <Adafruit_PWMServoDriver.h>
-#include <Adafruit_AS7341.h>
-#include <FastAccelStepper.h>
-
-// A API do PWM (LEDC) mudou do Arduino-ESP32 2.x para o 3.x. O projeto usa o 2.0.17
-// (platformio.ini); o #if isola a diferença caso alguém atualize a plataforma.
-//   2.x: ledcSetup(canal, freq, bits) + ledcAttachPin(pino, canal) + ledcWrite(canal, duty)
-//   3.x: ledcAttach(pino, freq, bits)                              + ledcWrite(pino,  duty)
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
-#define LEDC_API_3X 1
-#else
-#define LEDC_API_3X 0
-#endif
+#include <Wire.h>                     // comunicação I2C
+#include <Adafruit_PWMServoDriver.h>  // placa dos servos PCA9685
+#include <Adafruit_AS7341.h>          // sensor de cor
+#include <FastAccelStepper.h>         // gera os pulsos do motor de passo por hardware
 
 // =====================================================================
-//  2) PWM DOS MOTORES - dados de cada saída
+//  Dados das três saídas PWM
 // =====================================================================
 struct SaidaPwm
 {
-    uint8_t pino;
-    uint8_t canal_ledc;  // usado só na API 2.x
-    uint32_t freq_hz;
-    uint8_t percentual;
+    uint8_t pino;                 // pino do ESP32
+    uint8_t canal_ledc;           // canal do periférico de PWM (LEDC) do ESP32
+    uint8_t potencia_percentual;  // potência atual (0 a 100 %)
 };
 
-static SaidaPwm saidas[3] = {
-    {PIN_PWM_VIB1, LEDC_CANAL_VIB1, PWM_FREQ_PADRAO_HZ, 0},          // índice 0 = vibração 1
-    {PIN_PWM_VIB2, LEDC_CANAL_VIB2, PWM_FREQ_PADRAO_HZ, 0},          // índice 1 = vibração 2
-    {PIN_PWM_MOTOR_CC, LEDC_CANAL_MOTOR_CC, PWM_FREQ_PADRAO_HZ, 0},  // índice 2 = motor CC
+// Índice 0 = vibração 1, índice 1 = vibração 2, índice 2 = motor CC reserva
+static SaidaPwm saidas_pwm[3] = {
+    {PINO_PWM_VIBRACAO_1, CANAL_LEDC_VIBRACAO_1, 0},
+    {PINO_PWM_VIBRACAO_2, CANAL_LEDC_VIBRACAO_2, 0},
+    {PINO_PWM_MOTOR_CC_RESERVA, CANAL_LEDC_MOTOR_CC, 0},
 };
-static const uint8_t IDX_MOTOR_CC = 2;
-static bool led_ligado = false;
+static const uint8_t INDICE_MOTOR_CC = 2;
+static bool led_esta_ligado = false;
+
+// Declaradas aqui porque o hardware_iniciar() (lá em cima) chama elas (definidas mais abaixo)
+static bool esteira_iniciar();
+static bool servos_iniciar();
+static bool sensor_cor_iniciar();
 
 // =====================================================================
 //  1) ESTADO SEGURO E INÍCIO
 // =====================================================================
-void hardware_estado_seguro()
+void hardware_colocar_em_estado_seguro()
 {
-    // Ordem importa: primeiro o que pode causar dano se ficar ligado.
-    pinMode(PIN_EN, OUTPUT);
-    digitalWrite(PIN_EN, HIGH);  // driver do motor de passo desabilitado
-    pinMode(PIN_STEP, OUTPUT);
-    digitalWrite(PIN_STEP, LOW);
-    pinMode(PIN_DIR, OUTPUT);
-    digitalWrite(PIN_DIR, LOW);
+    // A ordem importa: primeiro o que pode machucar ou estragar se ligar sozinho.
+    pinMode(PINO_MOTOR_PASSO_HABILITA, OUTPUT);
+    digitalWrite(PINO_MOTOR_PASSO_HABILITA, HIGH);  // HIGH = TB6600 desabilitado (motor solto)
+    pinMode(PINO_MOTOR_PASSO_PULSO, OUTPUT);
+    digitalWrite(PINO_MOTOR_PASSO_PULSO, LOW);      // nenhum pulso
+    pinMode(PINO_MOTOR_PASSO_DIRECAO, OUTPUT);
+    digitalWrite(PINO_MOTOR_PASSO_DIRECAO, LOW);
     for (uint8_t i = 0; i < 3; i++)
     {
-        pinMode(saidas[i].pino, OUTPUT);
-        digitalWrite(saidas[i].pino, LOW);  // vibração e motor CC desligados
+        pinMode(saidas_pwm[i].pino, OUTPUT);
+        digitalWrite(saidas_pwm[i].pino, LOW);      // vibração e motor CC desligados
     }
-    pinMode(PIN_LED_AS7341, OUTPUT);
-    digitalWrite(PIN_LED_AS7341, !NIVEL_LED_LIGADO);  // LED apagado
-    led_ligado = false;
+    pinMode(PINO_LED_ILUMINACAO, OUTPUT);
+    digitalWrite(PINO_LED_ILUMINACAO, !NIVEL_PARA_LIGAR_LED);  // LED apagado
+    led_esta_ligado = false;
 }
 
-// Converte 0..100 % em duty de 0..1023 (10 bits)
-static uint32_t duty_de(uint8_t percentual)
+// Converte 0..100 % para o valor do PWM de 10 bits (0..1023)
+static uint32_t percentual_para_valor_pwm(uint8_t potencia_percentual)
 {
-    const uint32_t maximo = (1UL << PWM_RESOLUCAO_BITS) - 1;
-    return (percentual >= 100) ? maximo : (maximo * percentual) / 100;
+    const uint32_t valor_maximo = (1UL << PWM_RESOLUCAO_BITS) - 1;  // 2^10 - 1 = 1023
+    if (potencia_percentual >= 100)
+    {
+        return valor_maximo;
+    }
+    return (valor_maximo * potencia_percentual) / 100;
 }
 
-static void escrever_duty(SaidaPwm& s)
+// Manda a potência guardada na saída para o periférico de PWM
+static void aplicar_potencia(SaidaPwm& saida)
 {
-#if LEDC_API_3X
-    ledcWrite(s.pino, duty_de(s.percentual));
-#else
-    ledcWrite(s.canal_ledc, duty_de(s.percentual));
-#endif
-}
-
-static void configurar_saida(SaidaPwm& s)
-{
-#if LEDC_API_3X
-    ledcAttach(s.pino, s.freq_hz, PWM_RESOLUCAO_BITS);
-#else
-    ledcSetup(s.canal_ledc, s.freq_hz, PWM_RESOLUCAO_BITS);
-    ledcAttachPin(s.pino, s.canal_ledc);
-#endif
-    escrever_duty(s);
+    ledcWrite(saida.canal_ledc, percentual_para_valor_pwm(saida.potencia_percentual));
 }
 
 void hardware_iniciar()
 {
-    // Entradas. GPIO34, 35, 36 e 39 não têm pull-up interno: o pull-up é externo.
-    pinMode(PIN_INDUTIVO, INPUT);
-    pinMode(PIN_IR1, INPUT);
-    pinMode(PIN_IR2, INPUT);
-    pinMode(PIN_EMERGENCIA, INPUT);
-    pinMode(PIN_IR3, INPUT_PULLUP);
-    pinMode(PIN_IR4, INPUT_PULLUP);
-    pinMode(PIN_ENC_CLK, INPUT_PULLUP);
-    pinMode(PIN_ENC_DT, INPUT_PULLUP);
-    pinMode(PIN_ENC_SW, INPUT_PULLUP);
+    // --- Entradas ---
+    // Os pinos 34, 35, 36 e 39 não têm pull-up interno: usam o resistor da placa.
+    pinMode(PINO_SENSOR_INDUTIVO, INPUT);
+    pinMode(PINO_SENSOR_IR_1, INPUT);
+    pinMode(PINO_SENSOR_IR_2, INPUT);
+    pinMode(PINO_BOTAO_EMERGENCIA, INPUT);
+    // Os outros podem usar o pull-up interno do ESP32
+    pinMode(PINO_SENSOR_IR_3, INPUT_PULLUP);
+    pinMode(PINO_SENSOR_IR_4, INPUT_PULLUP);
+    pinMode(PINO_ENCODER_CLK, INPUT_PULLUP);
+    pinMode(PINO_ENCODER_DT, INPUT_PULLUP);
+    pinMode(PINO_ENCODER_BOTAO, INPUT_PULLUP);
 
-    // PWM: as três saídas começam em 0 %
+    // --- PWM: configura cada canal (frequência e resolução), liga ao pino e começa em 0 % ---
     for (uint8_t i = 0; i < 3; i++)
     {
-        configurar_saida(saidas[i]);
+        ledcSetup(saidas_pwm[i].canal_ledc, PWM_FREQUENCIA_HZ, PWM_RESOLUCAO_BITS);
+        ledcAttachPin(saidas_pwm[i].pino, saidas_pwm[i].canal_ledc);
+        aplicar_potencia(saidas_pwm[i]);
     }
 
-    // Esteira, servos e sensor de cor (cada um avisa no Serial se não responder)
+    // --- Esteira, servos e sensor de cor (cada um avisa no Serial se não responder) ---
     if (!esteira_iniciar())
     {
         Serial.println("ERRO: o gerador de pulsos da esteira nao iniciou!");
     }
-    esteira_parar_emergencia();  // garante EN = HIGH depois que a biblioteca assumiu o pino
+    esteira_parar_imediatamente();  // garante o motor solto depois que a biblioteca assumiu os pinos
     if (!servos_iniciar())
     {
-        Serial.println("AVISO: PCA9685 (servos) nao respondeu em 0x40.");
+        Serial.println("AVISO: placa dos servos (PCA9685) nao respondeu no endereco 0x40.");
     }
     if (!sensor_cor_iniciar())
     {
-        Serial.println("AVISO: AS7341 (cor) nao respondeu em 0x39.");
+        Serial.println("AVISO: sensor de cor (AS7341) nao respondeu no endereco 0x39.");
     }
 }
 
 // =====================================================================
 //  2) PWM DOS MOTORES E LED
 // =====================================================================
-static uint32_t limitar_freq(uint32_t hz)
+void vibracao_definir_potencia(uint8_t numero_motor, uint8_t potencia_percentual)
 {
-    if (hz < PWM_FREQ_MIN_HZ)
+    if (numero_motor < 1 || numero_motor > 2)
     {
-        return PWM_FREQ_MIN_HZ;
+        return;  // só existem os motores de vibração 1 e 2
     }
-    if (hz > PWM_FREQ_MAX_HZ)
+    SaidaPwm& saida = saidas_pwm[numero_motor - 1];  // motor 1 -> índice 0, motor 2 -> índice 1
+    saida.potencia_percentual = (potencia_percentual > 100) ? 100 : potencia_percentual;
+    aplicar_potencia(saida);
+}
+
+uint8_t vibracao_potencia_atual(uint8_t numero_motor)
+{
+    if (numero_motor < 1 || numero_motor > 2)
     {
-        return PWM_FREQ_MAX_HZ;
+        return 0;
     }
-    return hz;
+    return saidas_pwm[numero_motor - 1].potencia_percentual;
 }
 
-static void mudar_frequencia(SaidaPwm& s, uint32_t hz)
+void motor_cc_definir_potencia(uint8_t potencia_percentual)
 {
-    s.freq_hz = limitar_freq(hz);
-#if LEDC_API_3X
-    ledcChangeFrequency(s.pino, s.freq_hz, PWM_RESOLUCAO_BITS);
-#else
-    ledcSetup(s.canal_ledc, s.freq_hz, PWM_RESOLUCAO_BITS);  // reconfigura o canal
-#endif
-    escrever_duty(s);
+    saidas_pwm[INDICE_MOTOR_CC].potencia_percentual = (potencia_percentual > 100) ? 100 : potencia_percentual;
+    aplicar_potencia(saidas_pwm[INDICE_MOTOR_CC]);
 }
 
-bool vibracao_definir(uint8_t canal, uint8_t percentual)
+uint8_t motor_cc_potencia_atual()
 {
-    if (canal < 1 || canal > 2)
-    {
-        return false;
-    }
-    SaidaPwm& s = saidas[canal - 1];
-    s.percentual = (percentual > 100) ? 100 : percentual;
-    escrever_duty(s);
-    return true;
+    return saidas_pwm[INDICE_MOTOR_CC].potencia_percentual;
 }
 
-bool vibracao_definir_freq(uint8_t canal, uint32_t hz)
-{
-    if (canal < 1 || canal > 2)
-    {
-        return false;
-    }
-    mudar_frequencia(saidas[canal - 1], hz);
-    return true;
-}
-
-uint8_t vibracao_percentual(uint8_t canal)
-{
-    return (canal >= 1 && canal <= 2) ? saidas[canal - 1].percentual : 0;
-}
-
-uint32_t vibracao_freq(uint8_t canal)
-{
-    return (canal >= 1 && canal <= 2) ? saidas[canal - 1].freq_hz : 0;
-}
-
-void motor_cc_definir(uint8_t percentual)
-{
-    saidas[IDX_MOTOR_CC].percentual = (percentual > 100) ? 100 : percentual;
-    escrever_duty(saidas[IDX_MOTOR_CC]);
-}
-
-void motor_cc_definir_freq(uint32_t hz)
-{
-    mudar_frequencia(saidas[IDX_MOTOR_CC], hz);
-}
-
-uint8_t motor_cc_percentual()
-{
-    return saidas[IDX_MOTOR_CC].percentual;
-}
-
-uint32_t motor_cc_freq()
-{
-    return saidas[IDX_MOTOR_CC].freq_hz;
-}
-
-void pwm_parar_todos()
+void desligar_todas_saidas_pwm()
 {
     for (uint8_t i = 0; i < 3; i++)
     {
-        saidas[i].percentual = 0;
-        escrever_duty(saidas[i]);
+        saidas_pwm[i].potencia_percentual = 0;
+        aplicar_potencia(saidas_pwm[i]);
     }
 }
 
-void led_iluminacao(bool ligado)
+void led_iluminacao_ligar(bool ligar)
 {
-    led_ligado = ligado;
-    digitalWrite(PIN_LED_AS7341, ligado ? NIVEL_LED_LIGADO : !NIVEL_LED_LIGADO);
+    led_esta_ligado = ligar;
+    digitalWrite(PINO_LED_ILUMINACAO, ligar ? NIVEL_PARA_LIGAR_LED : !NIVEL_PARA_LIGAR_LED);
 }
 
-bool led_iluminacao_ligado()
+bool led_iluminacao_esta_ligado()
 {
-    return led_ligado;
+    return led_esta_ligado;
 }
 
 // =====================================================================
 //  3) ENTRADAS
 // =====================================================================
-static const uint8_t PINOS_IR[IR_QTD] = {PIN_IR1, PIN_IR2, PIN_IR3, PIN_IR4};
+static const uint8_t PINOS_DOS_SENSORES_IR[QUANTIDADE_SENSORES_IR] = {PINO_SENSOR_IR_1, PINO_SENSOR_IR_2,
+                                                                     PINO_SENSOR_IR_3, PINO_SENSOR_IR_4};
 
-bool indutivo_bruto()
+bool sensor_indutivo_leitura_unica()
 {
-    return digitalRead(PIN_INDUTIVO) == NIVEL_METAL;
+    return digitalRead(PINO_SENSOR_INDUTIVO) == NIVEL_QUANDO_TEM_METAL;
 }
 
-// Debounce do indutivo: só confirma metal se TODAS as leituras seguidas indicarem metal.
-// Filtra ruído elétrico do motor de passo e dos servos.
-bool metal_confirmado()
+// Só confirma metal se TODAS as leituras seguidas disserem "metal".
+// Isso filtra os picos de ruído elétrico do motor de passo e dos servos.
+bool sensor_indutivo_confirma_metal()
 {
-    for (uint8_t i = 0; i < INDUTIVO_LEITURAS; i++)
+    for (uint8_t leitura = 0; leitura < INDUTIVO_LEITURAS_PARA_CONFIRMAR; leitura++)
     {
-        if (!indutivo_bruto())
+        if (!sensor_indutivo_leitura_unica())
         {
-            return false;
+            return false;  // uma leitura sem metal já basta para dizer "não é metal"
         }
-        if (i + 1 < INDUTIVO_LEITURAS)
+        const bool falta_alguma_leitura = (leitura + 1 < INDUTIVO_LEITURAS_PARA_CONFIRMAR);
+        if (falta_alguma_leitura)
         {
-            delay(INDUTIVO_INTERVALO_MS);
+            delay(INDUTIVO_INTERVALO_ENTRE_LEITURAS_MS);
         }
     }
     return true;
 }
 
-bool ir_presente(uint8_t n)
+bool sensor_ir_ve_tampa(uint8_t numero_sensor)
 {
-    if (n < 1 || n > IR_QTD)
+    if (numero_sensor < 1 || numero_sensor > QUANTIDADE_SENSORES_IR)
     {
         return false;
     }
-    return digitalRead(PINOS_IR[n - 1]) == NIVEL_TAMPA_IR;
+    return digitalRead(PINOS_DOS_SENSORES_IR[numero_sensor - 1]) == NIVEL_QUANDO_IR_VE_TAMPA;
 }
 
-bool emergencia_ativa()
+bool botao_emergencia_leitura_unica()
 {
-    return digitalRead(PIN_EMERGENCIA) == NIVEL_EMERGENCIA;
+    return digitalRead(PINO_BOTAO_EMERGENCIA) == NIVEL_QUANDO_EMERGENCIA;
 }
 
-// Emergência com TRAVA: dispara na mesma hora em que o pino vai para HIGH,
-// mas só libera depois de EMERGENCIA_LIBERA_MS seguidos em LOW (evita "pisca").
-bool emergencia_estavel()
+// Emergência com TRAVA: dispara no mesmo instante em que o botão é apertado,
+// mas só libera depois de ficar solto por um tempo (evita "piscar" com mau contato).
+bool botao_emergencia_ativo()
 {
-    static bool travada = false;
-    static uint32_t ultimo_ativo_ms = 0;
-    if (emergencia_ativa())
+    // "static" dentro da função = a variável guarda o valor entre uma chamada e outra
+    static bool emergencia_travada = false;
+    static uint32_t ultimo_momento_apertado_ms = 0;
+    if (botao_emergencia_leitura_unica())
     {
-        travada = true;
-        ultimo_ativo_ms = millis();
+        emergencia_travada = true;
+        ultimo_momento_apertado_ms = millis();
     }
-    else if (travada && (millis() - ultimo_ativo_ms) >= EMERGENCIA_LIBERA_MS)
+    else if (emergencia_travada && (millis() - ultimo_momento_apertado_ms) >= EMERGENCIA_TEMPO_PARA_LIBERAR_MS)
     {
-        travada = false;
+        emergencia_travada = false;  // ficou solto tempo suficiente: libera
     }
-    return travada;
+    return emergencia_travada;
 }
 
-bool encoder_clk()
+bool encoder_pino_clk()
 {
-    return digitalRead(PIN_ENC_CLK);
+    return digitalRead(PINO_ENCODER_CLK);
 }
 
-bool encoder_dt()
+bool encoder_pino_dt()
 {
-    return digitalRead(PIN_ENC_DT);
+    return digitalRead(PINO_ENCODER_DT);
 }
 
-bool encoder_sw_apertado()
+bool encoder_botao_apertado()
 {
-    return digitalRead(PIN_ENC_SW) == LOW;
+    return digitalRead(PINO_ENCODER_BOTAO) == LOW;  // botão liga o pino ao GND
 }
 
 // =====================================================================
-//  4) SERVOS (PCA9685, I2C 0x40)
-//  Os servos NÃO recebem pulso ao ligar: ficam soltos até o primeiro comando.
+//  4) SERVOS (placa PCA9685 no I2C)
+//  Ao ligar, os servos NÃO recebem pulso: ficam soltos até o primeiro comando.
 // =====================================================================
-static Adafruit_PWMServoDriver pca(I2C_ADDR_PCA9685);
-static bool pca_presente = false;
-static int servo_us[SERVOS_QTD];  // último pulso enviado a cada canal (-1 = solto)
+static Adafruit_PWMServoDriver placa_servos(ENDERECO_I2C_SERVOS);
+static bool placa_servos_respondeu = false;
+static int pulso_atual_de_cada_canal[QUANTIDADE_CANAIS_SERVO];  // -1 = solto
 
-static bool responde_no_i2c(uint8_t endereco)
+// Pergunta no I2C se existe alguém naquele endereço
+static bool dispositivo_responde_no_i2c(uint8_t endereco)
 {
     Wire.beginTransmission(endereco);
-    return Wire.endTransmission() == 0;
+    return Wire.endTransmission() == 0;  // 0 = alguém respondeu
 }
 
-bool servos_iniciar()
+static bool servos_iniciar()
 {
-    for (uint8_t i = 0; i < SERVOS_QTD; i++)
+    for (uint8_t canal = 0; canal < QUANTIDADE_CANAIS_SERVO; canal++)
     {
-        servo_us[i] = -1;
+        pulso_atual_de_cada_canal[canal] = -1;
     }
-    pca_presente = responde_no_i2c(I2C_ADDR_PCA9685);
-    if (!pca_presente)
+    placa_servos_respondeu = dispositivo_responde_no_i2c(ENDERECO_I2C_SERVOS);
+    if (!placa_servos_respondeu)
     {
         return false;
     }
-    pca.begin();  // reinicia o chip: todas as saídas desligadas
-    pca.setOscillatorFrequency(PCA9685_OSC_HZ);
-    pca.setPWMFreq(SERVO_FREQ_HZ);
+    placa_servos.begin();                                      // reinicia o chip: todas as saídas desligadas
+    placa_servos.setOscillatorFrequency(PCA9685_OSCILADOR_HZ); // corrige o relógio interno do chip
+    placa_servos.setPWMFreq(SERVO_FREQUENCIA_HZ);              // 50 Hz, a frequência dos servos
     return true;
 }
 
-bool servos_presente()
+// A placa pode ter sido ligada depois do ESP: tenta de novo na hora de usar
+bool servos_estao_prontos()
 {
-    return pca_presente;
+    return placa_servos_respondeu || servos_iniciar();
 }
 
-// O PCA9685 pode ter sido ligado depois do boot: tenta de novo na hora de usar
-bool servos_prontos()
+bool servo_mover_para_pulso(uint8_t canal, uint16_t pulso_us)
 {
-    return pca_presente || servos_iniciar();
-}
-
-bool servo_escrever_us(uint8_t canal, uint16_t us)
-{
-    if (!pca_presente || canal >= SERVOS_QTD)
+    if (!placa_servos_respondeu || canal >= QUANTIDADE_CANAIS_SERVO)
     {
         return false;
     }
-    if (us < SERVO_US_MIN)
+    // Limita o pulso para não forçar o servo além do curso
+    if (pulso_us < SERVO_PULSO_MINIMO_US)
     {
-        us = SERVO_US_MIN;
+        pulso_us = SERVO_PULSO_MINIMO_US;
     }
-    if (us > SERVO_US_MAX)
+    if (pulso_us > SERVO_PULSO_MAXIMO_US)
     {
-        us = SERVO_US_MAX;
+        pulso_us = SERVO_PULSO_MAXIMO_US;
     }
-    pca.writeMicroseconds(canal, us);
-    servo_us[canal] = us;
+    placa_servos.writeMicroseconds(canal, pulso_us);
+    pulso_atual_de_cada_canal[canal] = pulso_us;
     return true;
 }
 
-bool servo_desligar(uint8_t canal)
+void servo_soltar(uint8_t canal)
 {
-    if (!pca_presente || canal >= SERVOS_QTD)
-    {
-        return false;
-    }
-    pca.setPWM(canal, 0, 4096);  // "full off": sem pulso, o servo fica solto
-    servo_us[canal] = -1;
-    return true;
-}
-
-void servos_desligar_todos()
-{
-    for (uint8_t i = 0; i < SERVOS_QTD; i++)
-    {
-        servo_desligar(i);
-    }
-}
-
-int servo_us_atual(uint8_t canal)
-{
-    return (canal < SERVOS_QTD) ? servo_us[canal] : -1;
-}
-
-// Diagnóstico: lê de volta o que o chip realmente guardou
-static bool ler_registrador(uint8_t reg, uint8_t* valor)
-{
-    Wire.beginTransmission(I2C_ADDR_PCA9685);
-    Wire.write(reg);
-    if (Wire.endTransmission(false) != 0)
-    {
-        return false;
-    }
-    if (Wire.requestFrom((uint8_t)I2C_ADDR_PCA9685, (uint8_t)1) != 1)
-    {
-        return false;
-    }
-    *valor = Wire.read();
-    return true;
-}
-
-void servos_diagnostico(uint8_t canal)
-{
-    uint8_t mode1, mode2, prescale, on_l, on_h, off_l, off_h;
-    const uint8_t base = 0x06 + 4 * canal;  // registrador LEDn_ON_L do canal
-    if (!ler_registrador(0x00, &mode1) || !ler_registrador(0x01, &mode2) ||
-        !ler_registrador(0xFE, &prescale) || !ler_registrador(base, &on_l) ||
-        !ler_registrador(base + 1, &on_h) || !ler_registrador(base + 2, &off_l) ||
-        !ler_registrador(base + 3, &off_h))
-    {
-        Serial.println("  ERRO: o PCA9685 nao respondeu na leitura dos registradores.");
-        return;
-    }
-    // O PCA9685 conta 4096 "ticks" por período; o pulso vai do tick ON até o tick OFF
-    const uint16_t ligar = ((uint16_t)(on_h & 0x1F) << 8) | on_l;
-    const uint16_t desligar = ((uint16_t)(off_h & 0x1F) << 8) | off_l;
-    const bool full_off = (off_h & 0x10) != 0;
-    const bool full_on = (on_h & 0x10) != 0;
-    const float us_por_tick = 1000000.0f * (prescale + 1) / (float)PCA9685_OSC_HZ;
-    Serial.printf("  MODE1 = 0x%02X (esperado 0x21: bit SLEEP = 0)%s\n", mode1,
-                  (mode1 & 0x10) ? "  <- CHIP DORMINDO!" : "");
-    Serial.printf("  MODE2 = 0x%02X\n", mode2);
-    Serial.printf("  PRESCALE = %u (esperado 131 para 50 Hz)\n", prescale);
-    Serial.printf("  Canal %u: ON=%u OFF=%u%s%s -> pulso de %.0f us (%.1f us por tick)\n", canal, ligar,
-                  desligar, full_on ? " [FULL ON]" : "", full_off ? " [FULL OFF = sem pulso]" : "",
-                  full_off ? 0.0f : (desligar - ligar) * us_por_tick, us_por_tick);
-}
-
-// =====================================================================
-//  5) ESTEIRA (NEMA 17 + TMC2209)
-//  Pulsos de STEP gerados por hardware (FastAccelStepper), com rampa.
-// =====================================================================
-static FastAccelStepperEngine motor_engine;
-static FastAccelStepper* motor = nullptr;
-static uint32_t velocidade_hz = STEPPER_VEL_HZ;
-static uint32_t aceleracao = STEPPER_ACEL;
-
-bool esteira_iniciar()
-{
-    motor_engine.init();
-    motor = motor_engine.stepperConnectToPin(PIN_STEP);
-    if (motor == nullptr)
-    {
-        return false;
-    }
-    motor->setDirectionPin(PIN_DIR);
-    motor->setEnablePin(PIN_EN);  // ativo em LOW, como o TMC2209
-    motor->setAutoEnable(true);   // energiza só quando for mover
-    motor->setDelayToEnable(STEPPER_ATRASO_ENABLE_US);
-    motor->setDelayToDisable(STEPPER_ATRASO_DESABILITAR_MS);
-    motor->setSpeedInHz(velocidade_hz);
-    motor->setAcceleration(aceleracao);
-    motor->disableOutputs();  // começa desabilitado (EN = HIGH)
-    return true;
-}
-
-bool esteira_mover_micropassos(int32_t n)
-{
-    if (motor == nullptr || n == 0)
-    {
-        return false;
-    }
-    return motor->move(n) == MOVE_OK;
-}
-
-bool esteira_mover_mm(float mm)
-{
-    return esteira_mover_micropassos(mm_para_micropassos(mm));
-}
-
-bool esteira_mover_ate(int32_t posicao)
-{
-    if (motor == nullptr)
-    {
-        return false;
-    }
-    return motor->moveTo(posicao) == MOVE_OK;
-}
-
-// Anda para frente sem parar, na velocidade atual (até esteira_parar_* ou um mover_ate)
-bool esteira_girar()
-{
-    if (motor == nullptr)
-    {
-        return false;
-    }
-    return motor->runForward() == MOVE_OK;
-}
-
-bool esteira_em_movimento()
-{
-    return motor != nullptr && motor->isRunning();
-}
-
-int32_t esteira_posicao()
-{
-    return motor ? motor->getCurrentPosition() : 0;
-}
-
-void esteira_parar_suave()
-{
-    if (motor)
-    {
-        motor->stopMove();
-    }
-}
-
-void esteira_parar_emergencia()
-{
-    if (motor)
-    {
-        motor->forceStop();  // sem rampa
-        motor->disableOutputs();
-    }
-    digitalWrite(PIN_EN, HIGH);  // garante o driver desabilitado
-}
-
-void esteira_habilitar(bool ligado)
-{
-    if (motor == nullptr)
+    if (!placa_servos_respondeu || canal >= QUANTIDADE_CANAIS_SERVO)
     {
         return;
     }
-    if (ligado)
+    placa_servos.setPWM(canal, 0, 4096);  // valor especial "sempre desligado": sem pulso
+    pulso_atual_de_cada_canal[canal] = -1;
+}
+
+void servo_soltar_todos()
+{
+    for (uint8_t canal = 0; canal < QUANTIDADE_CANAIS_SERVO; canal++)
     {
-        motor->enableOutputs();
+        servo_soltar(canal);
+    }
+}
+
+int servo_pulso_atual(uint8_t canal)
+{
+    return (canal < QUANTIDADE_CANAIS_SERVO) ? pulso_atual_de_cada_canal[canal] : -1;
+}
+
+// =====================================================================
+//  5) ESTEIRA (motor NEMA 17 + driver TB6600)
+//  A biblioteca FastAccelStepper usa um periférico do ESP32 para gerar os
+//  pulsos sozinho, com rampa de aceleração. Assim o loop() não precisa
+//  ficar gerando pulso e pode fazer outras coisas ao mesmo tempo.
+// =====================================================================
+static FastAccelStepperEngine gerenciador_motores;
+static FastAccelStepper* motor_esteira = nullptr;  // nullptr = motor ainda não foi criado
+static uint32_t velocidade_atual_micropassos_s = ESTEIRA_VELOCIDADE_TESTES_MICROPASSOS_S;
+
+static bool esteira_iniciar()
+{
+    gerenciador_motores.init();
+    motor_esteira = gerenciador_motores.stepperConnectToPin(PINO_MOTOR_PASSO_PULSO);
+    if (motor_esteira == nullptr)
+    {
+        return false;  // a biblioteca não conseguiu usar este pino
+    }
+    // true = DIR em HIGH conta para frente; o último número é a espera que o TB6600 pede
+    motor_esteira->setDirectionPin(PINO_MOTOR_PASSO_DIRECAO, true, ESTEIRA_ESPERA_TROCA_DIRECAO_US);
+    motor_esteira->setEnablePin(PINO_MOTOR_PASSO_HABILITA);  // ativo em LOW, como o TB6600
+    motor_esteira->setAutoEnable(true);  // energiza sozinho quando vai andar e solta quando para
+    motor_esteira->setDelayToEnable(ESTEIRA_ESPERA_APOS_HABILITAR_US);
+    motor_esteira->setDelayToDisable(ESTEIRA_DESLIGA_MOTOR_PARADO_APOS_MS);
+    motor_esteira->setSpeedInHz(velocidade_atual_micropassos_s);
+    motor_esteira->setAcceleration(ESTEIRA_ACELERACAO_MICROPASSOS_S2);
+    motor_esteira->disableOutputs();  // começa solto
+    return true;
+}
+
+bool esteira_andar_micropassos(int32_t quantidade_micropassos)
+{
+    if (motor_esteira == nullptr || quantidade_micropassos == 0)
+    {
+        return false;
+    }
+    return motor_esteira->move(quantidade_micropassos) == MOVE_OK;  // move = relativo à posição atual
+}
+
+bool esteira_andar_milimetros(float milimetros)
+{
+    return esteira_andar_micropassos(milimetros_para_micropassos(milimetros));
+}
+
+bool esteira_ir_para_posicao(int32_t posicao_micropassos)
+{
+    if (motor_esteira == nullptr)
+    {
+        return false;
+    }
+    return motor_esteira->moveTo(posicao_micropassos) == MOVE_OK;  // moveTo = posição absoluta
+}
+
+bool esteira_girar_sem_parar()
+{
+    if (motor_esteira == nullptr)
+    {
+        return false;
+    }
+    return motor_esteira->runForward() == MOVE_OK;
+}
+
+bool esteira_esta_andando()
+{
+    return motor_esteira != nullptr && motor_esteira->isRunning();
+}
+
+int32_t esteira_posicao_atual()
+{
+    return (motor_esteira != nullptr) ? motor_esteira->getCurrentPosition() : 0;
+}
+
+void esteira_parar_com_rampa()
+{
+    if (motor_esteira != nullptr)
+    {
+        motor_esteira->stopMove();  // desacelera usando a rampa
+    }
+}
+
+void esteira_parar_imediatamente()
+{
+    if (motor_esteira != nullptr)
+    {
+        motor_esteira->forceStop();       // para sem rampa
+        motor_esteira->disableOutputs();  // solta o motor
+    }
+    digitalWrite(PINO_MOTOR_PASSO_HABILITA, HIGH);  // garantia extra: TB6600 desabilitado
+}
+
+void esteira_energizar_motor(bool energizar)
+{
+    if (motor_esteira == nullptr)
+    {
+        return;
+    }
+    if (energizar)
+    {
+        motor_esteira->enableOutputs();  // motor "trava" no lugar
     }
     else
     {
-        motor->disableOutputs();
+        motor_esteira->disableOutputs();  // motor solto (gira com a mão)
     }
 }
 
-void esteira_definir_velocidade(uint32_t v)
+void esteira_definir_velocidade(uint32_t micropassos_por_segundo)
 {
-    velocidade_hz = v;
-    if (motor)
+    velocidade_atual_micropassos_s = micropassos_por_segundo;
+    if (motor_esteira != nullptr)
     {
-        motor->setSpeedInHz(v);
+        motor_esteira->setSpeedInHz(micropassos_por_segundo);
     }
 }
 
-void esteira_definir_aceleracao(uint32_t a)
+uint32_t esteira_velocidade_atual()
 {
-    aceleracao = a;
-    if (motor)
-    {
-        motor->setAcceleration((int32_t)a);
-    }
-}
-
-uint32_t esteira_velocidade()
-{
-    return velocidade_hz;
-}
-
-uint32_t esteira_aceleracao()
-{
-    return aceleracao;
-}
-
-// DIAGNÓSTICO: n pulsos de STEP "na mão" (digitalWrite), sem a biblioteca, para
-// separar problema de fiação de problema de software. Depois dele, REINICIE a placa.
-void esteira_teste_manual(uint32_t n, bool sentido, uint32_t meio_periodo_us)
-{
-    if (motor)
-    {
-        motor->forceStop();
-    }
-    // Devolve o pino STEP ao controle comum (a biblioteca o ligava a um gerador de pulsos)
-    gpio_matrix_out(PIN_STEP, SIG_GPIO_OUT_IDX, false, false);
-    pinMode(PIN_STEP, OUTPUT);
-    digitalWrite(PIN_STEP, LOW);
-    digitalWrite(PIN_DIR, sentido ? HIGH : LOW);
-    digitalWrite(PIN_EN, LOW);  // habilita o driver
-    delay(5);
-    for (uint32_t i = 0; i < n; i++)
-    {
-        digitalWrite(PIN_STEP, HIGH);
-        delayMicroseconds(meio_periodo_us);
-        digitalWrite(PIN_STEP, LOW);
-        delayMicroseconds(meio_periodo_us);
-    }
-    digitalWrite(PIN_EN, HIGH);  // desabilita de novo
+    return velocidade_atual_micropassos_s;
 }
 
 // =====================================================================
-//  6) SENSOR DE COR AS7341 (I2C 0x39)
-//  Aqui só há leitura crua. A matemática da cor está em lib/cor_math.
+//  6) SENSOR DE COR AS7341 (I2C)
+//  Aqui só existe a leitura "crua". As contas da cor estão em lib/cor_math.
 // =====================================================================
-static Adafruit_AS7341 as7341;
-static bool as_presente = false;
-static uint8_t ganho_idx = SENSOR_GANHO_INDICE;
+static Adafruit_AS7341 sensor_cor;
+static bool sensor_cor_respondeu = false;
+static uint8_t indice_ganho_atual = SENSOR_COR_INDICE_GANHO_PADRAO;
 
-// O buffer da biblioteca tem 12 valores (o chip lê em duas metades):
+// A biblioteca entrega 12 valores, porque o chip lê em duas metades:
 // [0..3]=F1..F4  [4]=CLEAR  [5]=NIR  [6..9]=F5..F8  [10]=CLEAR  [11]=NIR
-static const uint8_t POS_F[8] = {0, 1, 2, 3, 6, 7, 8, 9};
+// Esta tabela diz onde está cada um dos canais F1..F8 dentro desses 12.
+static const uint8_t POSICAO_DOS_CANAIS_F[8] = {0, 1, 2, 3, 6, 7, 8, 9};
 
-bool sensor_cor_iniciar()
+static bool sensor_cor_iniciar()
 {
-    // Sem resposta no I2C: sai logo (a biblioteca esperaria vários segundos)
-    if (!responde_no_i2c(I2C_ADDR_AS7341) || !as7341.begin(I2C_ADDR_AS7341, &Wire))
+    // Sem resposta no I2C: desiste logo (a biblioteca ficaria esperando vários segundos)
+    if (!dispositivo_responde_no_i2c(ENDERECO_I2C_SENSOR_COR) || !sensor_cor.begin(ENDERECO_I2C_SENSOR_COR, &Wire))
     {
-        as_presente = false;
+        sensor_cor_respondeu = false;
         return false;
     }
-    bool ok = as7341.setATIME(SENSOR_ATIME);
-    ok = as7341.setASTEP(SENSOR_ASTEP) && ok;
-    ok = as7341.setGain((as7341_gain_t)ganho_idx) && ok;
-    as_presente = ok;
-    return ok;
+    bool configurou = sensor_cor.setATIME(SENSOR_COR_ATIME);
+    configurou = sensor_cor.setASTEP(SENSOR_COR_ASTEP) && configurou;
+    configurou = sensor_cor.setGain((as7341_gain_t)indice_ganho_atual) && configurou;
+    sensor_cor_respondeu = configurou;
+    return configurou;
 }
 
-bool sensor_cor_presente()
+bool sensor_cor_esta_pronto()
 {
-    return as_presente;
+    return sensor_cor_respondeu || sensor_cor_iniciar();
 }
 
-bool sensor_cor_pronto()
+bool sensor_cor_fazer_leitura(LeituraSensorCor& leitura)
 {
-    return as_presente || sensor_cor_iniciar();
-}
-
-bool sensor_cor_ler(LeituraCrua& L)
-{
-    if (!as_presente || !responde_no_i2c(I2C_ADDR_AS7341))
+    if (!sensor_cor_respondeu || !dispositivo_responde_no_i2c(ENDERECO_I2C_SENSOR_COR))
     {
         return false;
     }
-    // Leitura com tempo limite: o readAllChannels() da biblioteca esperaria
-    // para sempre se o sensor travasse.
-    as7341.startReading();
-    const uint32_t inicio = millis();
-    while (!as7341.checkReadingProgress())
+    // Começa a medição e espera terminar, com tempo limite
+    // (a função pronta da biblioteca esperaria para sempre se o sensor travasse).
+    sensor_cor.startReading();
+    const uint32_t inicio_ms = millis();
+    while (!sensor_cor.checkReadingProgress())
     {
-        if (millis() - inicio >= SENSOR_TIMEOUT_MS)
+        if (millis() - inicio_ms >= SENSOR_COR_TEMPO_LIMITE_MS)
         {
-            return false;
+            return false;  // demorou demais: desiste
         }
         delay(2);
     }
-    uint16_t bruto[12];
-    if (!as7341.getAllChannels(bruto))
+    uint16_t valores_brutos[12];
+    if (!sensor_cor.getAllChannels(valores_brutos))
     {
         return false;
     }
-    L.saturada = false;
-    for (uint8_t k = 0; k < 8; k++)
+    // Copia F1..F8 para a ordem certa e confere se algum saturou
+    leitura.saturou = false;
+    for (uint8_t canal = 0; canal < 8; canal++)
     {
-        L.f[k] = bruto[POS_F[k]];
-        if (L.f[k] >= SENSOR_SATURACAO)
+        leitura.canais_f1_a_f8[canal] = valores_brutos[POSICAO_DOS_CANAIS_F[canal]];
+        if (leitura.canais_f1_a_f8[canal] >= SENSOR_COR_LIMITE_SATURACAO)
         {
-            L.saturada = true;
+            leitura.saturou = true;
         }
     }
-    L.clear = (uint16_t)(((uint32_t)bruto[4] + bruto[10]) / 2);  // média das duas metades
-    L.nir = (uint16_t)(((uint32_t)bruto[5] + bruto[11]) / 2);
+    // CLEAR e NIR aparecem nas duas metades: usa a média
+    leitura.canal_clear = (uint16_t)(((uint32_t)valores_brutos[4] + valores_brutos[10]) / 2);
+    leitura.canal_infravermelho = (uint16_t)(((uint32_t)valores_brutos[5] + valores_brutos[11]) / 2);
     return true;
 }
 
-bool sensor_cor_definir_ganho(uint8_t indice)
+bool sensor_cor_definir_ganho(uint8_t indice_ganho)
 {
-    if (indice > 10)
+    if (indice_ganho > 10)
     {
-        return false;
+        return false;  // o AS7341 só tem os índices 0 a 10
     }
-    ganho_idx = indice;
-    return as_presente ? as7341.setGain((as7341_gain_t)indice) : true;
+    indice_ganho_atual = indice_ganho;
+    return sensor_cor_respondeu ? sensor_cor.setGain((as7341_gain_t)indice_ganho) : true;
 }
 
-uint8_t sensor_cor_ganho_indice()
+uint8_t sensor_cor_indice_ganho()
 {
-    return ganho_idx;
+    return indice_ganho_atual;
 }
 
-// Índice 0 = 0,5x, 1 = 1x, 2 = 2x ... cada passo dobra: ganho = 0,5 × 2^índice
-float sensor_cor_ganho_x()
+// Cada índice dobra o ganho: índice 0 = 0,5x, 1 = 1x, 2 = 2x ... ganho = 0,5 × 2^índice
+float sensor_cor_ganho_multiplicador()
 {
-    return 0.5f * (float)(1UL << ganho_idx);
+    return 0.5f * (float)(1UL << indice_ganho_atual);
 }
 
-float sensor_cor_tint_ms()
+float sensor_cor_tempo_integracao_ms()
 {
-    return SENSOR_TINT_MS;
+    return SENSOR_COR_TEMPO_INTEGRACAO_MS;
 }

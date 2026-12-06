@@ -1,5 +1,5 @@
 // =====================================================================
-//  ui_logica.cpp - quadratura, botão e motor de menu (veja ui_logica.h)
+//  ui_logica.cpp - encoder, botão e menu (explicação no ui_logica.h)
 // =====================================================================
 #include "ui_logica.h"
 #include <stdio.h>
@@ -9,235 +9,233 @@ namespace ui
 {
 
 // =====================================================================
-//  1) QUADRATURA
+//  1) QUADRATURA DO ENCODER
 // =====================================================================
 
-// Tabela das 16 transições possíveis. Índice = (estado_antigo << 2) | estado_novo.
-// Sequência "para frente": 00 -> 01 -> 11 -> 10 -> 00 (cada passo vale +1).
-// Pular dois estados de uma vez (00 <-> 11 ou 01 <-> 10) é impossível num
-// encoder bom: é ruído, e vale 0.
-static const int8_t TABELA[16] = {
+// Tabela com as 16 mudanças possíveis. Índice = (estado_antigo << 2) | estado_novo.
+// +1 = um passo para a direita, -1 = para a esquerda, 0 = sem mudança ou
+// pulo impossível (00 <-> 11 ou 01 <-> 10), que só acontece com ruído.
+static const int8_t TABELA_TRANSICOES[16] = {
     /* antigo 00 */ 0,  +1, -1, 0,
     /* antigo 01 */ -1, 0,  0,  +1,
     /* antigo 10 */ +1, 0,  0,  -1,
     /* antigo 11 */ 0,  -1, +1, 0,
 };
 
-int8_t quad_passo(uint8_t estado_antigo, uint8_t estado_novo)
+void encoder_decodificador_iniciar(DecodificadorEncoder& decodificador, uint8_t estado_inicial,
+                                   int transicoes_por_clique, bool inverter_sentido)
 {
-    return TABELA[((estado_antigo & 3) << 2) | (estado_novo & 3)];
+    decodificador.estado_anterior = estado_inicial & 3;  // "& 3" fica só com os 2 bits (CLK e DT)
+    decodificador.transicoes_acumuladas = 0;
+    decodificador.transicoes_por_clique = (int8_t)(transicoes_por_clique < 1 ? 1 : transicoes_por_clique);
+    decodificador.inverter_sentido = inverter_sentido;
 }
 
-void quad_iniciar(Quadratura& q, uint8_t estado_inicial, int transicoes_por_clique, bool inverter)
+int8_t encoder_decodificador_atualizar(DecodificadorEncoder& decodificador, uint8_t estado_novo)
 {
-    q.estado = estado_inicial & 3;
-    q.acumulado = 0;
-    q.transicoes_por_clique = (int8_t)(transicoes_por_clique < 1 ? 1 : transicoes_por_clique);
-    q.inverter = inverter;
-}
-
-int8_t quad_atualizar(Quadratura& q, uint8_t novo_estado)
-{
-    novo_estado &= 3;
-    if (novo_estado == q.estado)
+    estado_novo &= 3;
+    if (estado_novo == decodificador.estado_anterior)
     {
         return 0;  // nada mudou
     }
-    const int8_t passo = quad_passo(q.estado, novo_estado);
-    q.estado = novo_estado;
+    // Consulta a tabela: esta mudança foi um passo para que lado?
+    const int8_t passo = TABELA_TRANSICOES[(decodificador.estado_anterior << 2) | estado_novo];
+    decodificador.estado_anterior = estado_novo;
     if (passo == 0)
     {
-        q.acumulado = 0;  // salto inválido: é ruído, recomeça a contagem
+        decodificador.transicoes_acumuladas = 0;  // pulo inválido = ruído: recomeça a contagem
         return 0;
     }
 
-    // Soma as transições; só completa um clique quando chegar a +4 ou -4
-    q.acumulado = (int8_t)(q.acumulado + passo);
-    if (q.acumulado >= q.transicoes_por_clique)
+    // Soma os passos; só vira um clique quando chegar a +4 ou -4
+    decodificador.transicoes_acumuladas = (int8_t)(decodificador.transicoes_acumuladas + passo);
+    if (decodificador.transicoes_acumuladas >= decodificador.transicoes_por_clique)
     {
-        q.acumulado = 0;
-        return q.inverter ? -1 : +1;
+        decodificador.transicoes_acumuladas = 0;
+        return decodificador.inverter_sentido ? -1 : +1;  // um clique para a direita
     }
-    if (q.acumulado <= -q.transicoes_por_clique)
+    if (decodificador.transicoes_acumuladas <= -decodificador.transicoes_por_clique)
     {
-        q.acumulado = 0;
-        return q.inverter ? +1 : -1;
+        decodificador.transicoes_acumuladas = 0;
+        return decodificador.inverter_sentido ? +1 : -1;  // um clique para a esquerda
     }
-    return 0;
+    return 0;  // ainda no meio de um clique
 }
 
 // =====================================================================
 //  2) BOTÃO
 // =====================================================================
-void botao_iniciar(Botao& b, uint16_t ms_debounce, uint16_t ms_longo)
+void botao_iniciar(EstadoBotao& botao, uint16_t tempo_antirrepique_ms, uint16_t tempo_clique_longo_ms)
 {
-    b.estavel = false;
-    b.lido = false;
-    b.t_mudanca = 0;
-    b.t_pressionado = 0;
-    b.longo_enviado = false;
-    b.ms_debounce = ms_debounce;
-    b.ms_longo = ms_longo;
+    botao.apertado_confirmado = false;
+    botao.ultima_leitura = false;
+    botao.momento_ultima_mudanca_ms = 0;
+    botao.momento_que_apertou_ms = 0;
+    botao.clique_longo_ja_avisado = false;
+    botao.tempo_antirrepique_ms = tempo_antirrepique_ms;
+    botao.tempo_clique_longo_ms = tempo_clique_longo_ms;
 }
 
-int botao_atualizar(Botao& b, bool pressionado, uint32_t agora_ms)
+int botao_atualizar(EstadoBotao& botao, bool esta_apertado, uint32_t agora_ms)
 {
-    // 1) Debounce: a leitura só vale depois de ficar igual por ms_debounce.
-    //    (o contato do botão "trepida" por alguns milissegundos ao apertar e soltar)
-    if (pressionado != b.lido)
+    // 1) Antirrepique: o contato "trepida" alguns milissegundos ao apertar e soltar.
+    //    A leitura só vale depois de ficar igual por tempo_antirrepique_ms.
+    if (esta_apertado != botao.ultima_leitura)
     {
-        b.lido = pressionado;
-        b.t_mudanca = agora_ms;
+        botao.ultima_leitura = esta_apertado;     // mudou: anota a leitura
+        botao.momento_ultima_mudanca_ms = agora_ms;  // e quando mudou
     }
-    if (b.lido != b.estavel && (agora_ms - b.t_mudanca) >= b.ms_debounce)
+    const bool leitura_estavel = (agora_ms - botao.momento_ultima_mudanca_ms) >= botao.tempo_antirrepique_ms;
+    if (botao.ultima_leitura != botao.apertado_confirmado && leitura_estavel)
     {
-        b.estavel = b.lido;
-        if (b.estavel)
+        botao.apertado_confirmado = botao.ultima_leitura;
+        if (botao.apertado_confirmado)
         {
-            // Acabou de ser apertado: começa a contar o tempo para o clique longo
-            b.t_pressionado = agora_ms;
-            b.longo_enviado = false;
-            return BTN_NADA;
+            // Acabou de apertar: começa a contar o tempo para o clique longo
+            botao.momento_que_apertou_ms = agora_ms;
+            botao.clique_longo_ja_avisado = false;
+            return BOTAO_NADA;
         }
-        // Acabou de ser solto: é um clique curto, a não ser que o longo já tenha saído
-        return b.longo_enviado ? BTN_NADA : BTN_CLIQUE;
+        // Acabou de soltar: é clique curto, a não ser que o longo já tenha sido avisado
+        return botao.clique_longo_ja_avisado ? BOTAO_NADA : BOTAO_CLIQUE_CURTO;
     }
 
-    // 2) Clique longo: avisa uma vez, enquanto o botão ainda está apertado
-    if (b.estavel && !b.longo_enviado && (agora_ms - b.t_pressionado) >= b.ms_longo)
+    // 2) Clique longo: avisa uma vez, com o botão ainda apertado
+    const bool segurou_tempo_suficiente =
+        (agora_ms - botao.momento_que_apertou_ms) >= botao.tempo_clique_longo_ms;
+    if (botao.apertado_confirmado && !botao.clique_longo_ja_avisado && segurou_tempo_suficiente)
     {
-        b.longo_enviado = true;
-        return BTN_LONGO;
+        botao.clique_longo_ja_avisado = true;
+        return BOTAO_CLIQUE_LONGO;
     }
-    return BTN_NADA;
+    return BOTAO_NADA;
 }
 
 // =====================================================================
 //  3) MENU
 // =====================================================================
-static const uint32_t PERIODO_VIVO_MS = 250;  // de quanto em quanto tempo uma tela viva se atualiza
+static const uint32_t INTERVALO_ATUALIZAR_TELA_VIVA_MS = 250;  // tela viva redesenha 4 vezes por segundo
 
-// Quebra de linha "palavra por palavra" (usada para o nome grande no carrossel).
-// Para cada linha: anda letra por letra até a largura e lembra onde terminou a
-// última palavra inteira; corta ali. Se nenhuma palavra coube, corta no limite.
-int quebrar_texto(const char* texto, int largura, char saida[][MENU_TEXTO_MAX], int max_linhas)
+int quebrar_texto_em_linhas(const char* texto, int largura, char saida[][MENU_TAMANHO_TEXTO], int maximo_linhas)
 {
-    if (largura > MENU_TEXTO_MAX - 1)
+    if (largura > MENU_TAMANHO_TEXTO - 1)
     {
-        largura = MENU_TEXTO_MAX - 1;
+        largura = MENU_TAMANHO_TEXTO - 1;
     }
     if (texto == nullptr || largura < 1)
     {
         return 0;
     }
-    int n = 0;
-    const char* p = texto;
-    while (n < max_linhas)
+    int linhas_usadas = 0;
+    const char* posicao = texto;  // onde começa a próxima linha
+    while (linhas_usadas < maximo_linhas)
     {
-        while (*p == ' ')
+        while (*posicao == ' ')
         {
-            p++;  // a linha nunca começa com espaço
+            posicao++;  // uma linha nunca começa com espaço
         }
-        if (*p == '\0')
+        if (*posicao == '\0')
         {
-            break;
+            break;  // acabou o texto
         }
-        int corte = 0;  // quantas letras vão para esta linha
-        int i = 0;
-        while (i < largura && p[i] != '\0')
+        // Anda letra por letra até a largura e lembra onde terminou a última palavra inteira
+        int letras_nesta_linha = 0;
+        int letra = 0;
+        while (letra < largura && posicao[letra] != '\0')
         {
-            i++;
-            if (p[i] == ' ' || p[i] == '\0')
+            letra++;
+            if (posicao[letra] == ' ' || posicao[letra] == '\0')
             {
-                corte = i;  // uma palavra terminou aqui e ainda cabe
+                letras_nesta_linha = letra;  // uma palavra acaba aqui e ainda cabe
             }
         }
-        if (corte == 0)
+        if (letras_nesta_linha == 0)
         {
-            corte = i;  // palavra maior que a linha: parte no limite
+            letras_nesta_linha = letra;  // palavra maior que a linha: corta no limite
         }
-        memcpy(saida[n], p, (size_t)corte);
-        saida[n][corte] = '\0';
-        n++;
-        p += corte;
+        memcpy(saida[linhas_usadas], posicao, (size_t)letras_nesta_linha);
+        saida[linhas_usadas][letras_nesta_linha] = '\0';
+        linhas_usadas++;
+        posicao += letras_nesta_linha;
     }
-    return n;
+    return linhas_usadas;
 }
 
-void Menu::iniciar(const Item* raiz, int n_raiz, const char* titulo_raiz, Tela* tela)
+void Menu::iniciar(const Item* itens_raiz, int quantidade_itens_raiz, const char* titulo_raiz, Tela* tela)
 {
     tela_ = tela;
-    nivel_ = 0;
-    pilha_[0].itens = raiz;
-    pilha_[0].n = n_raiz;
-    pilha_[0].sel = 0;
-    pilha_[0].titulo = titulo_raiz;
-    editando_ = false;
-    vivo_ = nullptr;
-    vivo_n_ = 0;
+    nivel_atual_ = 0;
+    pilha_niveis_[0].itens = itens_raiz;
+    pilha_niveis_[0].quantidade_itens = quantidade_itens_raiz;
+    pilha_niveis_[0].item_selecionado = 0;
+    pilha_niveis_[0].titulo = titulo_raiz;
+    editando_valor_ = false;
+    tela_aberta_ = nullptr;
+    quantidade_linhas_da_tela_ = 0;
     tem_aviso_ = false;
-    agora_ = 0;
     redesenhar();
 }
 
-// Gira o carrossel 'delta' itens (depois do último vem o primeiro, e vice-versa)
-void Menu::mover(int delta)
+// Anda no carrossel; depois do último item volta para o primeiro (e vice-versa)
+void Menu::girar_carrossel(int quantidade)
 {
-    Nivel& n = pilha_[nivel_];
-    if (n.n <= 0)
+    NivelAberto& nivel = pilha_niveis_[nivel_atual_];
+    if (nivel.quantidade_itens <= 0)
     {
         return;
     }
-    n.sel = (n.sel + delta + n.n) % n.n;
+    nivel.item_selecionado =
+        (nivel.item_selecionado + quantidade + nivel.quantidade_itens) % nivel.quantidade_itens;
 }
 
-// Chama a função da tela aberta com um evento e guarda as linhas que ela montou
-void Menu::chamar_tela(int ev)
+// Chama a função da tela aberta e guarda as linhas que ela escreveu
+void Menu::chamar_funcao_da_tela(int evento)
 {
-    if (vivo_ == nullptr || vivo_->tela == nullptr)
+    if (tela_aberta_ == nullptr || tela_aberta_->tela == nullptr)
     {
-        vivo_n_ = 0;
+        quantidade_linhas_da_tela_ = 0;
         return;
     }
-    int n = vivo_->tela(ev, vivo_linhas_, MENU_LINHAS_VISIVEIS);
-    if (n < 0)
+    int linhas = tela_aberta_->tela(evento, linhas_da_tela_, MENU_LINHAS_POR_TELA);
+    if (linhas < 0)
     {
-        n = 0;
+        linhas = 0;
     }
-    if (n > MENU_LINHAS_VISIVEIS)
+    if (linhas > MENU_LINHAS_POR_TELA)
     {
-        n = MENU_LINHAS_VISIVEIS;
+        linhas = MENU_LINHAS_POR_TELA;
     }
-    vivo_n_ = n;
+    quantidade_linhas_da_tela_ = linhas;
 }
 
-void Menu::abrir_tela(const Item* it)
+void Menu::abrir_tela(const Item* item)
 {
-    vivo_ = it;
-    t_vivo_ = agora_;
-    chamar_tela(EV_ENTRAR);  // a tela fica sabendo que abriu (ex.: zera a calibração)
+    tela_aberta_ = item;
+    momento_ultima_atualizacao_tela_ms_ = agora_ms_;
+    chamar_funcao_da_tela(EVENTO_ENTRAR);  // avisa a tela que ela abriu
 }
 
-void Menu::evento(int ev)
+void Menu::tratar_evento(int evento)
 {
-    if (ev == EV_NADA)
+    if (evento == EVENTO_NADA)
     {
         return;
     }
 
-    // --- Tela viva ou interativa aberta ---
-    if (vivo_ != nullptr)
+    // --- Caso 1: há uma tela de texto aberta ---
+    if (tela_aberta_ != nullptr)
     {
-        const bool interativa = (vivo_->tipo == ITEM_TELA);
-        const bool sair = (ev == EV_LONGO) || (!interativa && ev == EV_CLIQUE);
-        if (sair)
+        const bool e_interativa = (tela_aberta_->tipo == ITEM_TELA);
+        // Tela viva sai com clique ou clique longo; tela interativa só com clique longo
+        const bool deve_sair = (evento == EVENTO_CLIQUE_LONGO) || (!e_interativa && evento == EVENTO_CLIQUE);
+        if (deve_sair)
         {
-            chamar_tela(EV_SAIR);  // a tela pode desligar o que ligou (ex.: LED)
-            vivo_ = nullptr;
+            chamar_funcao_da_tela(EVENTO_SAIR);  // a tela desliga o que ligou (ex.: LED)
+            tela_aberta_ = nullptr;
         }
-        else if (interativa)
+        else if (e_interativa)
         {
-            chamar_tela(ev);  // giro e clique vão para a tela
+            chamar_funcao_da_tela(evento);  // giro e clique vão para a tela
         }
         else
         {
@@ -247,88 +245,90 @@ void Menu::evento(int ev)
         return;
     }
 
-    Nivel& n = pilha_[nivel_];
-    if (n.n <= 0)
+    NivelAberto& nivel = pilha_niveis_[nivel_atual_];
+    if (nivel.quantidade_itens <= 0)
     {
-        // Lista vazia: só dá para voltar
-        if (ev == EV_LONGO && nivel_ > 0)
+        // Lista vazia: a única coisa possível é voltar
+        if (evento == EVENTO_CLIQUE_LONGO && nivel_atual_ > 0)
         {
-            nivel_--;
+            nivel_atual_--;
             redesenhar();
         }
         return;
     }
-    const Item& it = n.itens[n.sel];
+    const Item& item = nivel.itens[nivel.item_selecionado];
 
-    // --- Editando um valor: girar muda, clique confirma ---
-    if (editando_)
+    // --- Caso 2: editando um número (girar muda, clique confirma) ---
+    if (editando_valor_)
     {
-        if (ev == EV_ESQ || ev == EV_DIR)
+        if (evento == EVENTO_ESQUERDA || evento == EVENTO_DIREITA)
         {
-            int32_t v = it.ler ? it.ler() : 0;
-            v += (ev == EV_DIR) ? it.passo : -it.passo;
-            if (v < it.min)
+            int32_t valor = item.ler ? item.ler() : 0;
+            valor += (evento == EVENTO_DIREITA) ? item.passo : -item.passo;
+            // Não deixa passar dos limites
+            if (valor < item.minimo)
             {
-                v = it.min;
+                valor = item.minimo;
             }
-            if (v > it.max)
+            if (valor > item.maximo)
             {
-                v = it.max;
+                valor = item.maximo;
             }
-            if (it.escrever)
+            if (item.escrever)
             {
-                it.escrever(v);
+                item.escrever(valor);
             }
         }
         else
         {
-            editando_ = false;  // clique ou clique longo: termina a edição
+            editando_valor_ = false;  // clique (curto ou longo) termina a edição
         }
         redesenhar();
         return;
     }
 
-    // --- Navegando na lista ---
-    switch (ev)
+    // --- Caso 3: navegando pela lista ---
+    switch (evento)
     {
-        case EV_ESQ:
-            mover(-1);
+        case EVENTO_ESQUERDA:
+            girar_carrossel(-1);
             break;
-        case EV_DIR:
-            mover(+1);
+        case EVENTO_DIREITA:
+            girar_carrossel(+1);
             break;
-        case EV_LONGO:
-            if (nivel_ > 0)
+        case EVENTO_CLIQUE_LONGO:
+            if (nivel_atual_ > 0)
             {
-                nivel_--;  // volta um nível
+                nivel_atual_--;  // volta um nível
             }
             break;
-        case EV_CLIQUE:
-            if (it.tipo == ITEM_SUBMENU)
+        case EVENTO_CLIQUE:
+            if (item.tipo == ITEM_SUBMENU)
             {
-                if (nivel_ + 1 < MENU_PROFUNDIDADE_MAX && it.filhos != nullptr)
+                // Abre o submenu: empilha um nível novo
+                if (nivel_atual_ + 1 < MENU_PROFUNDIDADE_MAXIMA && item.filhos != nullptr)
                 {
-                    nivel_++;
-                    pilha_[nivel_].itens = it.filhos;
-                    pilha_[nivel_].n = it.n_filhos;
-                    pilha_[nivel_].sel = 0;
-                    pilha_[nivel_].titulo = it.titulo;
+                    nivel_atual_++;
+                    pilha_niveis_[nivel_atual_].itens = item.filhos;
+                    pilha_niveis_[nivel_atual_].quantidade_itens = item.quantidade_filhos;
+                    pilha_niveis_[nivel_atual_].item_selecionado = 0;
+                    pilha_niveis_[nivel_atual_].titulo = item.titulo;
                 }
             }
-            else if (it.tipo == ITEM_ACAO)
+            else if (item.tipo == ITEM_ACAO)
             {
-                if (it.acao)
+                if (item.acao)
                 {
-                    it.acao();
+                    item.acao();  // executa a ação
                 }
             }
-            else if (it.tipo == ITEM_VALOR)
+            else if (item.tipo == ITEM_VALOR)
             {
-                editando_ = (it.ler != nullptr && it.escrever != nullptr);
+                editando_valor_ = (item.ler != nullptr && item.escrever != nullptr);  // entra na edição
             }
-            else if (it.tipo == ITEM_VIVO || it.tipo == ITEM_TELA)
+            else if (item.tipo == ITEM_VIVO || item.tipo == ITEM_TELA)
             {
-                abrir_tela(&it);
+                abrir_tela(&item);
             }
             break;
         default:
@@ -339,31 +339,58 @@ void Menu::evento(int ev)
 
 void Menu::atualizar(uint32_t agora_ms)
 {
-    agora_ = agora_ms;
-    if (vivo_ != nullptr)
+    agora_ms_ = agora_ms;
+    if (tela_aberta_ != nullptr)
     {
-        // Tela aberta: pede linhas novas de tempos em tempos
-        if (agora_ - t_vivo_ >= PERIODO_VIVO_MS)
+        // Tela aberta: pede linhas novas de tempos em tempos (valores ao vivo)
+        if (agora_ms_ - momento_ultima_atualizacao_tela_ms_ >= INTERVALO_ATUALIZAR_TELA_VIVA_MS)
         {
-            t_vivo_ = agora_;
-            chamar_tela(EV_NADA);
+            momento_ultima_atualizacao_tela_ms_ = agora_ms_;
+            chamar_funcao_da_tela(EVENTO_NADA);
             redesenhar();
         }
         return;
     }
-    if (tem_aviso_ && (int32_t)(agora_ - t_aviso_fim_) >= 0)
+    // O aviso venceu? Volta o rodapé normal.
+    if (tem_aviso_ && (int32_t)(agora_ms_ - momento_fim_do_aviso_ms_) >= 0)
     {
-        tem_aviso_ = false;  // o aviso venceu: volta o rodapé normal
+        tem_aviso_ = false;
         redesenhar();
     }
 }
 
-void Menu::aviso(const char* texto, uint32_t duracao_ms)
+void Menu::mostrar_aviso(const char* texto, uint32_t duracao_ms)
 {
-    snprintf(aviso_, sizeof(aviso_), "%s", texto);
+    snprintf(texto_do_aviso_, sizeof(texto_do_aviso_), "%s", texto);
     tem_aviso_ = true;
-    t_aviso_fim_ = agora_ + duracao_ms;
+    momento_fim_do_aviso_ms_ = agora_ms_ + duracao_ms;
     redesenhar();
+}
+
+// Escreve um número inteiro com vírgula "imaginária": (175, 1) -> "17.5"
+static void formatar_valor(int32_t valor, int casas_decimais, char* saida, int tamanho)
+{
+    if (casas_decimais <= 0)
+    {
+        snprintf(saida, tamanho, "%ld", (long)valor);
+        return;
+    }
+    if (casas_decimais > 3)
+    {
+        casas_decimais = 3;  // mais que 3 casas não cabe bem na tela
+    }
+    int32_t divisor = 1;
+    for (int i = 0; i < casas_decimais; i++)
+    {
+        divisor *= 10;  // 1 casa -> divide por 10, 2 casas -> por 100
+    }
+    const char* sinal = (valor < 0) ? "-" : "";
+    const int32_t positivo = (valor < 0) ? -valor : valor;
+    // Parte depois da vírgula com zeros à esquerda (ex.: 1705 com 2 casas -> "17.05")
+    char parte_decimal[8];
+    snprintf(parte_decimal, sizeof(parte_decimal), "%03ld", (long)(positivo % divisor));
+    const char* digitos_decimais = parte_decimal + (3 - casas_decimais);  // fica só com as casas pedidas
+    snprintf(saida, tamanho, "%s%ld.%s", sinal, (long)(positivo / divisor), digitos_decimais);
 }
 
 void Menu::redesenhar()
@@ -372,57 +399,58 @@ void Menu::redesenhar()
     {
         return;
     }
-    // --- Tela viva ou interativa: desenha as linhas que a própria tela montou ---
-    if (vivo_ != nullptr)
+    // --- Tela de texto aberta: desenha as linhas que ela montou ---
+    if (tela_aberta_ != nullptr)
     {
-        const char* ponteiros[MENU_LINHAS_VISIVEIS];
-        for (int i = 0; i < vivo_n_; i++)
+        const char* ponteiros_linhas[MENU_LINHAS_POR_TELA];
+        for (int i = 0; i < quantidade_linhas_da_tela_; i++)
         {
-            ponteiros[i] = vivo_linhas_[i];
+            ponteiros_linhas[i] = linhas_da_tela_[i];
         }
-        const char* rodape = (vivo_->tipo == ITEM_TELA) ? "clique:ok segure:sai" : "clique: sair";
-        if (tem_aviso_ && (int32_t)(agora_ - t_aviso_fim_) < 0)
+        const char* rodape = (tela_aberta_->tipo == ITEM_TELA) ? "clique:ok segure:sai" : "clique: sair";
+        if (tem_aviso_ && (int32_t)(agora_ms_ - momento_fim_do_aviso_ms_) < 0)
         {
-            rodape = aviso_;
+            rodape = texto_do_aviso_;
         }
-        tela_->desenhar_linhas(vivo_->titulo, ponteiros, vivo_n_, rodape);
+        tela_->desenhar_linhas(tela_aberta_->titulo, ponteiros_linhas, quantidade_linhas_da_tela_, rodape);
         return;
     }
 
-    // --- Carrossel: só o item da vez ---
-    const Nivel& n = pilha_[nivel_];
-    if (n.n <= 0)
+    // --- Carrossel: mostra só o item selecionado ---
+    const NivelAberto& nivel = pilha_niveis_[nivel_atual_];
+    if (nivel.quantidade_itens <= 0)
     {
-        tela_->desenhar_linhas(n.titulo, nullptr, 0, "segure: volta");
+        tela_->desenhar_linhas(nivel.titulo, nullptr, 0, "segure: volta");
         return;
     }
-    const Item& it = n.itens[n.sel];
-    char valor[MENU_TEXTO_MAX];
-    const char* p_valor = nullptr;  // só itens VALOR mostram um número
-    if (it.tipo == ITEM_VALOR)
+    const Item& item = nivel.itens[nivel.item_selecionado];
+    char texto_valor[MENU_TAMANHO_TEXTO];
+    const char* valor_para_mostrar = nullptr;  // só itens VALOR mostram um número
+    if (item.tipo == ITEM_VALOR)
     {
-        snprintf(valor, sizeof(valor), "%ld", it.ler ? (long)it.ler() : 0L);
-        p_valor = valor;
+        formatar_valor(item.ler ? item.ler() : 0, item.casas_decimais, texto_valor, sizeof(texto_valor));
+        valor_para_mostrar = texto_valor;
     }
-    // Rodapé = o que o botão faz agora ("seg" = segure o botão). Cabe em 21 letras.
+    // Rodapé: diz o que o botão faz agora ("seg" = segure o botão)
     const char* rodape;
-    if (editando_)
+    if (editando_valor_)
     {
         rodape = "gire:muda clique:ok";
     }
     else if (tem_aviso_)
     {
-        rodape = aviso_;
+        rodape = texto_do_aviso_;
     }
-    else if (it.tipo == ITEM_SUBMENU)
+    else if (item.tipo == ITEM_SUBMENU)
     {
-        rodape = (nivel_ > 0) ? "clique:abre seg:volta" : "clique: abrir";
+        rodape = (nivel_atual_ > 0) ? "clique:abre seg:volta" : "clique: abrir";
     }
     else
     {
-        rodape = (nivel_ > 0) ? "clique:ok seg:volta" : "clique: ok";
+        rodape = (nivel_atual_ > 0) ? "clique:ok seg:volta" : "clique: ok";
     }
-    tela_->desenhar_item(n.titulo, n.sel + 1, n.n, it.titulo, p_valor, editando_, rodape);
+    tela_->desenhar_item(nivel.titulo, nivel.item_selecionado + 1, nivel.quantidade_itens, item.titulo,
+                         valor_para_mostrar, editando_valor_, rodape);
 }
 
 }  // namespace ui

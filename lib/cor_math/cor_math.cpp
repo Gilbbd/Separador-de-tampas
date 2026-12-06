@@ -1,227 +1,210 @@
+// =====================================================================
+//  cor_math.cpp - contas da cor (explicação geral no cor_math.h)
+// =====================================================================
 #include "cor_math.h"
 #include <math.h>
 
 namespace cormath
 {
 
-static const float INFINITO = 1.0e30f;
+static const float DISTANCIA_INFINITA = 1.0e30f;  // "mais longe que qualquer cor"
 
 // ---------------------------------------------------------------------
-//  Estatística básica
+//  Mediana: ordena (ordenação por inserção, boa para vetores pequenos)
+//  e pega o valor do meio.
 // ---------------------------------------------------------------------
-float mediana(float* v, int n)
+float mediana(float* valores, int quantidade)
 {
-    if (n <= 0)
-        return 0.0f;
-    for (int i = 1; i < n; i++)
-    {  // ordenação por inserção (vetores pequenos)
-        const float x = v[i];
-        int j = i - 1;
-        while (j >= 0 && v[j] > x)
-        {
-            v[j + 1] = v[j];
-            j--;
-        }
-        v[j + 1] = x;
+    if (quantidade <= 0)
+    {
+        return 0.0f;  // nada para ordenar
     }
-    return (n % 2 == 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
-}
-
-float mediana3(float a, float b, float c)
-{
-    float v[3] = {a, b, c};
-    return mediana(v, 3);
+    // Ordenação por inserção: cada valor "anda para a esquerda" até achar seu lugar
+    for (int indice_atual = 1; indice_atual < quantidade; indice_atual++)
+    {
+        const float valor_para_inserir = valores[indice_atual];
+        int indice_comparado = indice_atual - 1;
+        while (indice_comparado >= 0 && valores[indice_comparado] > valor_para_inserir)
+        {
+            valores[indice_comparado + 1] = valores[indice_comparado];  // empurra o maior para a direita
+            indice_comparado--;
+        }
+        valores[indice_comparado + 1] = valor_para_inserir;  // coloca no lugar certo
+    }
+    // Quantidade ímpar: o do meio. Par: a média dos dois do meio.
+    if (quantidade % 2 == 1)
+    {
+        return valores[quantidade / 2];
+    }
+    return 0.5f * (valores[quantidade / 2 - 1] + valores[quantidade / 2]);
 }
 
 // ---------------------------------------------------------------------
-//  Normalização e representação
+//  Normalização: assim a mesma tampa dá o mesmo número com ganho 32x ou 64x
 // ---------------------------------------------------------------------
-float normalizar(float contagem, float ganho_x, float tint_ms)
+float normalizar(float contagem, float ganho_multiplicador, float tempo_integracao_ms)
 {
-    const float divisor = ganho_x * tint_ms;
-    return (divisor > 0.0f) ? contagem / divisor : 0.0f;
+    const float divisor = ganho_multiplicador * tempo_integracao_ms;
+    if (divisor <= 0.0f)
+    {
+        return 0.0f;  // evita divisão por zero
+    }
+    return contagem / divisor;
 }
 
-bool calcular_z(const float I[NUM_CANAIS], float z[NUM_COMP])
+// ---------------------------------------------------------------------
+//  Impressão digital: 8 proporções + brilho
+// ---------------------------------------------------------------------
+bool calcular_impressao_digital(const float intensidades[QUANTIDADE_CANAIS],
+                                float impressao_digital[TAMANHO_IMPRESSAO_DIGITAL])
 {
-    float B = 0.0f;
-    for (int i = 0; i < NUM_CANAIS; i++)
-        B += I[i];
-    if (!(B > 0.0f))
-    {  // também rejeita NaN
-        for (int i = 0; i < NUM_COMP; i++)
-            z[i] = 0.0f;
+    // B = soma das 8 intensidades = brilho total da tampa
+    float brilho_total = 0.0f;
+    for (int canal = 0; canal < QUANTIDADE_CANAIS; canal++)
+    {
+        brilho_total += intensidades[canal];
+    }
+    // "!(B > 0)" também pega o caso de B ser NaN (número inválido)
+    if (!(brilho_total > 0.0f))
+    {
+        for (int i = 0; i < TAMANHO_IMPRESSAO_DIGITAL; i++)
+        {
+            impressao_digital[i] = 0.0f;
+        }
         return false;
     }
-    for (int i = 0; i < NUM_CANAIS; i++)
-        z[i] = I[i] / B;      // proporção p_i
-    z[NUM_CANAIS] = logf(B);  // brilho ln B
+    // Proporção de cada canal: quanto aquela cor de luz representa do total
+    for (int canal = 0; canal < QUANTIDADE_CANAIS; canal++)
+    {
+        impressao_digital[canal] = intensidades[canal] / brilho_total;
+    }
+    // Último número: logaritmo do brilho (o log "achata" a diferença entre claro e escuro)
+    impressao_digital[QUANTIDADE_CANAIS] = logf(brilho_total);
     return true;
 }
 
 // ---------------------------------------------------------------------
-//  Detector de tampa
+//  Calibração: μ = mediana e σ = 1,4826 × MAD para cada um dos 9 números
+//  MAD = mediana dos desvios |amostra - μ|. O fator 1,4826 faz o MAD valer
+//  o mesmo que um desvio padrão comum quando os dados são "normais".
 // ---------------------------------------------------------------------
-void detector_iniciar(Detector& d, float b0, float sigma0, float lambda, float k_entrada, float k_saida,
-                      float sigma_min)
+bool calibrar_modelo(const float amostras[][TAMANHO_IMPRESSAO_DIGITAL], int quantidade_amostras,
+                     float variacao_minima_proporcoes, float variacao_minima_brilho, ModeloDaCor& modelo)
 {
-    d.b = b0;
-    d.s2 = sigma0 * sigma0;
-    d.lambda = lambda;
-    d.k_entrada = k_entrada;
-    d.k_saida = k_saida;
-    d.sigma_min = sigma_min;
-    d.presente = false;
-}
-
-float detector_sigma(const Detector& d)
-{
-    const float s = sqrtf(d.s2);
-    return (s > d.sigma_min) ? s : d.sigma_min;
-}
-
-int detector_atualizar(Detector& d, float x)
-{
-    const float desvio = fabsf(x - d.b);
-    const float sigma = detector_sigma(d);
-
-    if (d.presente)
+    modelo.valido = false;
+    modelo.quantidade_amostras = 0;
+    const int MAXIMO_AMOSTRAS = 64;
+    if (quantidade_amostras < 3 || quantidade_amostras > MAXIMO_AMOSTRAS)
     {
-        // Fundo congelado enquanto houver tampa. Só sai quando voltar a menos de k_saida·σ.
-        if (desvio < d.k_saida * sigma)
+        return false;  // com menos de 3 amostras não dá para estimar a variação
+    }
+
+    float coluna[MAXIMO_AMOSTRAS];  // os valores de UM número em todas as amostras
+    for (int numero = 0; numero < TAMANHO_IMPRESSAO_DIGITAL; numero++)
+    {
+        // 1) Valor típico μ = mediana da coluna
+        for (int amostra = 0; amostra < quantidade_amostras; amostra++)
         {
-            d.presente = false;
-            return EVT_SAIU;
+            coluna[amostra] = amostras[amostra][numero];
         }
-        return EVT_NENHUM;
+        const float valor_tipico = mediana(coluna, quantidade_amostras);
+
+        // 2) MAD = mediana dos desvios até μ
+        for (int amostra = 0; amostra < quantidade_amostras; amostra++)
+        {
+            coluna[amostra] = fabsf(amostras[amostra][numero] - valor_tipico);
+        }
+        const float mad = mediana(coluna, quantidade_amostras);
+
+        // 3) σ com piso: o último número (brilho) tem um piso diferente
+        const bool e_o_brilho = (numero == QUANTIDADE_CANAIS);
+        const float variacao_minima = e_o_brilho ? variacao_minima_brilho : variacao_minima_proporcoes;
+        const float variacao = 1.4826f * mad;
+        modelo.valor_tipico[numero] = valor_tipico;
+        modelo.variacao[numero] = (variacao > variacao_minima) ? variacao : variacao_minima;
     }
-
-    if (desvio > d.k_entrada * sigma)
-    {
-        d.presente = true;  // chegou: esta leitura NÃO entra no fundo
-        return EVT_CHEGOU;
-    }
-
-    // Câmara vazia: atualiza a variância (com o fundo ANTERIOR) e depois o fundo
-    d.s2 = d.lambda * (x - d.b) * (x - d.b) + (1.0f - d.lambda) * d.s2;
-    d.b = d.lambda * x + (1.0f - d.lambda) * d.b;
-    return EVT_NENHUM;
-}
-
-// ---------------------------------------------------------------------
-//  Modelo de cor
-// ---------------------------------------------------------------------
-bool modelo_calibrar(const float z[][NUM_COMP], int n, float sigma_min_prop, float sigma_min_lnB, Modelo& m)
-{
-    m.valido = false;
-    m.n = 0;
-    if (n < 3 || n > 256 || !(sigma_min_prop > 0.0f) || !(sigma_min_lnB > 0.0f))
-        return false;
-
-    float coluna[256];
-    for (int k = 0; k < NUM_COMP; k++)
-    {
-        for (int j = 0; j < n; j++)
-            coluna[j] = z[j][k];
-        const float mu = mediana(coluna, n);  // μ = mediana
-        for (int j = 0; j < n; j++)
-            coluna[j] = fabsf(z[j][k] - mu);
-        const float mad = mediana(coluna, n);  // MAD
-        const float piso = (k == NUM_CANAIS) ? sigma_min_lnB : sigma_min_prop;
-        const float sigma = 1.4826f * mad;  // σ robusto
-        m.mu[k] = mu;
-        m.sigma[k] = (sigma > piso) ? sigma : piso;
-    }
-    m.n = n;
-    m.valido = true;
+    modelo.quantidade_amostras = quantidade_amostras;
+    modelo.valido = true;
     return true;
 }
 
-float distancia(const Modelo& m, const float z[NUM_COMP])
+// ---------------------------------------------------------------------
+//  Distância: cada diferença é dividida pela variação daquele número.
+//  Assim um número que varia pouco "pesa" mais (é mais confiável).
+// ---------------------------------------------------------------------
+float distancia_ate_cor(const ModeloDaCor& modelo, const float impressao_digital[TAMANHO_IMPRESSAO_DIGITAL])
 {
-    float soma = 0.0f;
-    for (int k = 0; k < NUM_COMP; k++)
+    float soma_dos_quadrados = 0.0f;
+    for (int numero = 0; numero < TAMANHO_IMPRESSAO_DIGITAL; numero++)
     {
-        const float q = (z[k] - m.mu[k]) / m.sigma[k];
-        soma += q * q;
+        const float diferenca_em_sigmas =
+            (impressao_digital[numero] - modelo.valor_tipico[numero]) / modelo.variacao[numero];
+        soma_dos_quadrados += diferenca_em_sigmas * diferenca_em_sigmas;
     }
-    return sqrtf(soma);
+    return sqrtf(soma_dos_quadrados);
 }
 
 // ---------------------------------------------------------------------
 //  Decisão
 // ---------------------------------------------------------------------
-Decisao decidir(const Modelo* modelos, int n_modelos, const float z[NUM_COMP], float T, float fator_margem,
-                float* distancias_saida)
+Decisao decidir_cor(const ModeloDaCor* modelos, int quantidade_modelos,
+                    const float impressao_digital[TAMANHO_IMPRESSAO_DIGITAL], float limiar_T, float margem,
+                    float* distancias_saida)
 {
-    Decisao r;
-    r.cor = -1;
-    r.melhor = -1;
-    r.d_min = INFINITO;
-    r.d_segunda = INFINITO;
-    r.motivo = DEC_SEM_MODELO;
+    Decisao decisao;
+    decisao.cor_aceita = -1;
+    decisao.cor_mais_parecida = -1;
+    decisao.menor_distancia = DISTANCIA_INFINITA;
+    decisao.segunda_distancia = DISTANCIA_INFINITA;
+    decisao.motivo = MOTIVO_SEM_CALIBRACAO;
 
-    for (int i = 0; i < n_modelos; i++)
+    // Passa por todas as cores guardando a 1ª e a 2ª menores distâncias
+    for (int cor = 0; cor < quantidade_modelos; cor++)
     {
-        if (distancias_saida)
-            distancias_saida[i] = -1.0f;  // -1 = modelo não calibrado
-        if (!modelos[i].valido)
-            continue;
-        const float d = distancia(modelos[i], z);
-        if (distancias_saida)
-            distancias_saida[i] = d;
-        if (d < r.d_min)
-        {  // novo melhor: o antigo vira o 2º
-            r.d_segunda = r.d_min;
-            r.d_min = d;
-            r.melhor = i;
-        }
-        else if (d < r.d_segunda)
+        if (distancias_saida != nullptr)
         {
-            r.d_segunda = d;
+            distancias_saida[cor] = -1.0f;  // -1 = esta cor não está calibrada
+        }
+        if (!modelos[cor].valido)
+        {
+            continue;  // pula cores não calibradas
+        }
+        const float distancia = distancia_ate_cor(modelos[cor], impressao_digital);
+        if (distancias_saida != nullptr)
+        {
+            distancias_saida[cor] = distancia;
+        }
+        if (distancia < decisao.menor_distancia)
+        {
+            // Achou uma mais parecida: a que era a 1ª vira a 2ª
+            decisao.segunda_distancia = decisao.menor_distancia;
+            decisao.menor_distancia = distancia;
+            decisao.cor_mais_parecida = cor;
+        }
+        else if (distancia < decisao.segunda_distancia)
+        {
+            decisao.segunda_distancia = distancia;  // não é a melhor, mas é a 2ª melhor
         }
     }
-    if (r.melhor < 0)
-        return r;  // nenhum modelo válido
 
-    if (r.d_min > T)
-        r.motivo = DEC_LONGE;
-    else if (r.d_segunda < fator_margem * r.d_min)
-        r.motivo = DEC_AMBIGUA;
-    else
+    if (decisao.cor_mais_parecida < 0)
     {
-        r.motivo = DEC_OK;
-        r.cor = r.melhor;
+        return decisao;  // nenhuma cor calibrada
     }
-    return r;
-}
-
-// ---------------------------------------------------------------------
-//  Debounce do indutivo
-// ---------------------------------------------------------------------
-void debounce_iniciar(DebounceMetal& d, int n_necessario)
-{
-    d.n_necessario = (n_necessario < 1) ? 1 : n_necessario;
-    d.contagem = 0;
-    d.ultimo_bruto = false;
-    d.estado = false;
-}
-
-bool debounce_atualizar(DebounceMetal& d, bool leitura_bruta)
-{
-    if (leitura_bruta == d.ultimo_bruto)
+    if (decisao.menor_distancia > limiar_T)
     {
-        if (d.contagem < d.n_necessario)
-            d.contagem++;
+        decisao.motivo = MOTIVO_LONGE_DE_TODAS;  // nem a mais parecida é parecida o bastante
+    }
+    else if (decisao.segunda_distancia < margem * decisao.menor_distancia)
+    {
+        decisao.motivo = MOTIVO_AMBIGUA;  // duas cores quase empatadas: melhor não arriscar
     }
     else
     {
-        d.ultimo_bruto = leitura_bruta;  // mudou: recomeça a contagem
-        d.contagem = 1;
+        decisao.motivo = MOTIVO_COR_ACEITA;
+        decisao.cor_aceita = decisao.cor_mais_parecida;
     }
-    if (d.contagem >= d.n_necessario)
-        d.estado = d.ultimo_bruto;
-    return d.estado;
+    return decisao;
 }
 
 }  // namespace cormath

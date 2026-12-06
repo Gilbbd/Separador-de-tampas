@@ -1,6 +1,12 @@
 // =====================================================================
-//  ui_logica.h - lógica da interface (C++ puro, sem Arduino)
-//  Quadratura do encoder, botão (clique curto e longo) e menu em árvore.
+//  ui_logica.h - lógica da interface (C++ puro: não usa nada do Arduino)
+//
+//  Três partes:
+//   1. Quadratura: transforma os sinais CLK e DT do encoder em "girou
+//      um clique para a direita/esquerda".
+//   2. Botão: filtra o repique do contato e separa clique curto de longo.
+//   3. Menu: uma árvore de itens mostrada como carrossel (um item por vez).
+//      Girar = trocar de item, clique = entrar/confirmar, segurar = voltar.
 // =====================================================================
 #pragma once
 #include <stdint.h>
@@ -9,204 +15,185 @@ namespace ui
 {
 
 // ---------------------------------------------------------------------
-//  EVENTOS que a interface entende
-//  (o encoder produz ESQ, DIR, CLIQUE e LONGO; ENTRAR e SAIR são avisos
-//   que o menu manda para uma tela quando ela abre e quando ela fecha)
+//  EVENTOS que o menu entende
+//  O encoder gera ESQUERDA, DIREITA, CLIQUE e CLIQUE_LONGO.
+//  ENTRAR e SAIR são avisos que o menu manda para uma tela quando ela
+//  abre e quando ela fecha (para ela ligar/desligar o que precisar).
 // ---------------------------------------------------------------------
 enum Evento
 {
-    EV_NADA = 0,    // nada aconteceu (também usado para "só atualize a tela")
-    EV_ESQ = 1,     // girou um clique para a esquerda
-    EV_DIR = 2,     // girou um clique para a direita
-    EV_CLIQUE = 3,  // apertou e soltou o botão
-    EV_LONGO = 4,   // segurou o botão (= voltar)
-    EV_ENTRAR = 5,  // a tela acabou de abrir
-    EV_SAIR = 6     // a tela vai fechar
+    EVENTO_NADA = 0,          // nada aconteceu (ou "só atualize a tela")
+    EVENTO_ESQUERDA = 1,      // girou um clique para a esquerda
+    EVENTO_DIREITA = 2,       // girou um clique para a direita
+    EVENTO_CLIQUE = 3,        // apertou e soltou o botão
+    EVENTO_CLIQUE_LONGO = 4,  // segurou o botão (= voltar)
+    EVENTO_ENTRAR = 5,        // a tela acabou de abrir
+    EVENTO_SAIR = 6           // a tela vai fechar
 };
 
 // =====================================================================
-//  1) QUADRATURA: estado = (CLK << 1) | DT, sequência 00-01-11-10.
-//  Cada transição vale +1 ou -1; 4 transições = 1 clique do encoder.
+//  1) QUADRATURA DO ENCODER
+//  Estado = (CLK << 1) | DT. Girando para um lado a sequência é
+//  00 -> 01 -> 11 -> 10 -> 00. Cada mudança vale +1 ou -1 e quatro
+//  mudanças seguidas no mesmo sentido formam UM clique do encoder.
 // =====================================================================
-
-// Passo de UMA transição: +1, -1 ou 0 (sem mudança ou salto impossível = ruído).
-int8_t quad_passo(uint8_t estado_antigo, uint8_t estado_novo);
-
-struct Quadratura
+struct DecodificadorEncoder
 {
-    uint8_t estado;                // último estado visto: (CLK << 1) | DT
-    int8_t acumulado;              // soma das transições até completar um clique
-    int8_t transicoes_por_clique;  // 4 na maioria dos KY-040 (alguns usam 2)
-    bool inverter;                 // troca o sentido, se o encoder girar "ao contrário"
+    uint8_t estado_anterior;          // último estado lido: (CLK << 1) | DT
+    int8_t transicoes_acumuladas;     // soma das mudanças até completar um clique
+    int8_t transicoes_por_clique;     // 4 na maioria dos KY-040 (alguns usam 2)
+    bool inverter_sentido;            // troca direita/esquerda se o encoder estiver "ao contrário"
 };
 
-void quad_iniciar(Quadratura& q, uint8_t estado_inicial, int transicoes_por_clique, bool inverter);
+void encoder_decodificador_iniciar(DecodificadorEncoder& decodificador, uint8_t estado_inicial,
+                                   int transicoes_por_clique, bool inverter_sentido);
 
-// Chame a cada mudança nos pinos. Devolve +1 ou -1 quando completa UM clique, senão 0.
-int8_t quad_atualizar(Quadratura& q, uint8_t novo_estado);
+// Chamar a cada mudança nos pinos. Devolve +1 (direita) ou -1 (esquerda)
+// quando completa UM clique; senão devolve 0.
+int8_t encoder_decodificador_atualizar(DecodificadorEncoder& decodificador, uint8_t estado_novo);
 
 // =====================================================================
-//  2) BOTÃO (debounce, clique curto e clique longo)
+//  2) BOTÃO (antirrepique, clique curto e clique longo)
 // =====================================================================
-enum EventoBotao
+enum ResultadoBotao
 {
-    BTN_NADA = 0,
-    BTN_CLIQUE = 1,  // apertou e soltou antes do tempo longo (avisa AO SOLTAR)
-    BTN_LONGO = 2    // ficou apertado pelo tempo longo (avisa NA HORA, uma vez)
+    BOTAO_NADA = 0,
+    BOTAO_CLIQUE_CURTO = 1,  // apertou e soltou antes do tempo longo (avisa AO SOLTAR)
+    BOTAO_CLIQUE_LONGO = 2   // ficou apertado pelo tempo longo (avisa NA HORA, uma vez)
 };
 
-struct Botao
+struct EstadoBotao
 {
-    bool estavel;            // estado confirmado (true = apertado)
-    bool lido;               // última leitura bruta
-    uint32_t t_mudanca;      // quando a leitura bruta mudou
-    uint32_t t_pressionado;  // quando o botão foi confirmado como apertado
-    bool longo_enviado;      // o clique longo já foi avisado nesta pressão
-    uint16_t ms_debounce;    // tempo estável para aceitar uma mudança
-    uint16_t ms_longo;       // tempo apertado para virar clique longo
+    bool apertado_confirmado;         // estado já filtrado (true = apertado)
+    bool ultima_leitura;              // última leitura crua do pino
+    uint32_t momento_ultima_mudanca_ms;  // quando a leitura crua mudou pela última vez
+    uint32_t momento_que_apertou_ms;     // quando o aperto foi confirmado
+    bool clique_longo_ja_avisado;     // para avisar o clique longo só uma vez
+    uint16_t tempo_antirrepique_ms;   // tempo que a leitura tem que ficar parada
+    uint16_t tempo_clique_longo_ms;   // tempo apertado para virar clique longo
 };
 
-void botao_iniciar(Botao& b, uint16_t ms_debounce, uint16_t ms_longo);
+void botao_iniciar(EstadoBotao& botao, uint16_t tempo_antirrepique_ms, uint16_t tempo_clique_longo_ms);
 
-// Chame sempre que puder, com a leitura atual (true = apertado) e o tempo em ms.
-int botao_atualizar(Botao& b, bool pressionado, uint32_t agora_ms);
+// Chamar sempre, com a leitura atual (true = apertado) e o tempo atual em ms.
+int botao_atualizar(EstadoBotao& botao, bool esta_apertado, uint32_t agora_ms);
 
 // =====================================================================
-//  3) MENU: árvore de itens (SUBMENU, AÇÃO, VALOR, VIVO, TELA) mostrada
-//  como carrossel. Girar = navegar, clique = entrar, segurar = voltar.
+//  3) MENU
 // =====================================================================
-const int MENU_PROFUNDIDADE_MAX = 4;  // submenus dentro de submenus
-const int MENU_LINHAS_VISIVEIS = 5;   // linhas de uma tela viva (fonte pequena, 21 colunas)
-const int MENU_TEXTO_MAX = 24;        // tamanho de cada linha de texto (o OLED mostra 21)
+const int MENU_PROFUNDIDADE_MAXIMA = 4;  // submenu dentro de submenu, até 4 níveis
+const int MENU_LINHAS_POR_TELA = 5;      // linhas de uma tela de texto (letra pequena)
+const int MENU_TAMANHO_TEXTO = 24;       // tamanho de cada linha (o OLED mostra 21 letras)
 
-// Interface de saída: o menu "desenha" chamando estas funções. Implementações:
-// TelaOled e TelaSerial (src/interface.cpp) e TelaFalsa (testes).
+// "Molde" de uma tela: o menu só chama estas duas funções para desenhar.
+// Quem desenha de verdade é a TelaOled ou a TelaSerial (src/interface.cpp).
 class Tela
 {
 public:
     virtual ~Tela()
     {
     }
-    // Carrossel: o item 'pos' (1, 2, ...) de 'total'. 'valor' = nullptr se o item não tem número.
-    // 'editando' = true enquanto o giro muda o valor.
-    virtual void desenhar_item(const char* titulo, int pos, int total, const char* nome, const char* valor,
-                               bool editando, const char* rodape) = 0;
-    // Tela viva ou interativa: linhas de texto já montadas pela própria tela.
-    virtual void desenhar_linhas(const char* titulo, const char* const* linhas, int n_linhas,
+    // Carrossel: mostra o item 'posicao' de 'total'. 'valor' = nullptr se o item não tem número.
+    virtual void desenhar_item(const char* titulo, int posicao, int total, const char* nome_item,
+                               const char* valor, bool editando, const char* rodape) = 0;
+    // Tela de texto: linhas já montadas pela própria tela.
+    virtual void desenhar_linhas(const char* titulo, const char* const* linhas, int quantidade_linhas,
                                  const char* rodape) = 0;
 };
 
-// Quebra um texto em linhas de até 'largura' letras, sem cortar palavras
-// (uma palavra maior que a linha é partida). Devolve quantas linhas usou.
-// Ex.: ("Calibrar cores", 10) -> "Calibrar" / "cores"
-int quebrar_texto(const char* texto, int largura, char saida[][MENU_TEXTO_MAX], int max_linhas);
+// Quebra um texto em linhas de até 'largura' letras sem cortar palavras.
+// Ex.: ("Calibrar cores", 10) -> "Calibrar" / "cores". Devolve quantas linhas usou.
+int quebrar_texto_em_linhas(const char* texto, int largura, char saida[][MENU_TAMANHO_TEXTO],
+                            int maximo_linhas);
 
+// Tipos de item do menu
 enum TipoItem
 {
-    ITEM_SUBMENU = 0,
-    ITEM_ACAO = 1,
-    ITEM_VALOR = 2,
-    ITEM_VIVO = 3,
-    ITEM_TELA = 4
+    ITEM_SUBMENU = 0,  // abre outra lista de itens
+    ITEM_ACAO = 1,     // executa uma função ao clicar
+    ITEM_VALOR = 2,    // número que se muda girando (clique entra e sai da edição)
+    ITEM_VIVO = 3,     // tela de texto que se atualiza sozinha (clique sai)
+    ITEM_TELA = 4      // tela interativa: recebe giro e clique (segurar sai)
 };
 
-typedef void (*FnAcao)();
-typedef int32_t (*FnLer)();
-typedef void (*FnEscrever)(int32_t);
-// Tela viva/interativa: recebe o evento (EV_NADA = só atualizar), preenche até
-// 'max_linhas' linhas de texto e devolve quantas preencheu.
-typedef int (*FnTela)(int evento, char linhas[][MENU_TEXTO_MAX], int max_linhas);
+typedef void (*FuncaoAcao)();                 // ITEM_ACAO
+typedef int32_t (*FuncaoLerValor)();          // ITEM_VALOR: devolve o valor atual
+typedef void (*FuncaoEscreverValor)(int32_t); // ITEM_VALOR: grava o valor novo
+// ITEM_VIVO/ITEM_TELA: recebe o evento, escreve as linhas e devolve quantas escreveu.
+typedef int (*FuncaoTela)(int evento, char linhas[][MENU_TAMANHO_TEXTO], int maximo_linhas);
 
 struct Item
 {
     const char* titulo;
-    int tipo;
-    const Item* filhos;  // SUBMENU: lista de itens filhos
-    int n_filhos;
-    FnAcao acao;          // AÇÃO
-    FnLer ler;            // VALOR: lê o valor onde ele mora
-    FnEscrever escrever;  // VALOR: grava o valor novo
-    int32_t min, max, passo;
-    FnTela tela;  // VIVO e TELA
+    int tipo;                       // um dos TipoItem
+    const Item* filhos;             // SUBMENU: a lista que ele abre
+    int quantidade_filhos;
+    FuncaoAcao acao;                // ACAO
+    FuncaoLerValor ler;             // VALOR
+    FuncaoEscreverValor escrever;   // VALOR
+    int32_t minimo, maximo, passo;  // VALOR: limites e quanto muda por clique
+    int casas_decimais;             // VALOR: 1 = mostra 175 como "17.5"
+    FuncaoTela tela;                // VIVO e TELA
 };
 
-// Funções para montar os itens de forma legível (veja a árvore em src/interface.cpp)
+// Funções que montam os itens (deixam a árvore em interface.cpp fácil de ler)
 template <int N> constexpr Item item_submenu(const char* titulo, const Item (&filhos)[N])
 {
-    return Item{titulo, ITEM_SUBMENU, filhos, N, nullptr, nullptr, nullptr, 0, 0, 0, nullptr};
+    return Item{titulo, ITEM_SUBMENU, filhos, N, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr};
 }
-constexpr Item item_acao(const char* titulo, FnAcao acao)
+constexpr Item item_acao(const char* titulo, FuncaoAcao acao)
 {
-    return Item{titulo, ITEM_ACAO, nullptr, 0, acao, nullptr, nullptr, 0, 0, 0, nullptr};
+    return Item{titulo, ITEM_ACAO, nullptr, 0, acao, nullptr, nullptr, 0, 0, 0, 0, nullptr};
 }
-constexpr Item item_valor(const char* titulo, FnLer ler, FnEscrever escrever, int32_t minimo, int32_t maximo,
-                          int32_t passo)
+constexpr Item item_valor(const char* titulo, FuncaoLerValor ler, FuncaoEscreverValor escrever, int32_t minimo,
+                          int32_t maximo, int32_t passo, int casas_decimais = 0)
 {
-    return Item{titulo, ITEM_VALOR, nullptr, 0, nullptr, ler, escrever, minimo, maximo, passo, nullptr};
+    return Item{titulo, ITEM_VALOR, nullptr, 0, nullptr, ler, escrever, minimo, maximo, passo, casas_decimais,
+                nullptr};
 }
-constexpr Item item_vivo(const char* titulo, FnTela tela)
+constexpr Item item_vivo(const char* titulo, FuncaoTela tela)
 {
-    return Item{titulo, ITEM_VIVO, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, tela};
+    return Item{titulo, ITEM_VIVO, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, tela};
 }
-constexpr Item item_tela(const char* titulo, FnTela tela)
+constexpr Item item_tela(const char* titulo, FuncaoTela tela)
 {
-    return Item{titulo, ITEM_TELA, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, tela};
+    return Item{titulo, ITEM_TELA, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, tela};
 }
 
 class Menu
 {
 public:
-    void iniciar(const Item* raiz, int n_raiz, const char* titulo_raiz, Tela* tela);
-
-    // Um evento do encoder. Redesenha a tela se algo mudou.
-    void evento(int ev);
-
-    // Chamar sempre no loop: atualiza telas vivas e apaga avisos vencidos.
-    void atualizar(uint32_t agora_ms);
-
+    void iniciar(const Item* itens_raiz, int quantidade_itens_raiz, const char* titulo_raiz, Tela* tela);
+    void tratar_evento(int evento);           // um evento do encoder; redesenha se algo mudou
+    void atualizar(uint32_t agora_ms);        // chamar sempre: atualiza telas vivas e avisos
     void redesenhar();
-
-    // Mensagem curta no rodapé (ex.: "Salvo!") por alguns milissegundos.
-    void aviso(const char* texto, uint32_t duracao_ms = 2000);
-
-    int profundidade() const
-    {
-        return nivel_ + 1;
-    }
-    bool editando() const
-    {
-        return editando_;
-    }
-    bool em_tela_viva() const
-    {
-        return vivo_ != nullptr;
-    }
+    void mostrar_aviso(const char* texto, uint32_t duracao_ms = 2000);  // mensagem curta no rodapé
 
 private:
-    // Cada nível aberto do menu (raiz, submenu, sub-submenu...) fica numa pilha.
-    struct Nivel
+    // Cada nível aberto (raiz, submenu, sub-submenu...) fica guardado numa pilha
+    struct NivelAberto
     {
         const Item* itens;
-        int n;
-        int sel;  // item mostrado no carrossel
+        int quantidade_itens;
+        int item_selecionado;  // qual item o carrossel está mostrando
         const char* titulo;
     };
 
-    void mover(int delta);
-    void abrir_tela(const Item* it);
-    void chamar_tela(int ev);
+    void girar_carrossel(int quantidade);
+    void abrir_tela(const Item* item);
+    void chamar_funcao_da_tela(int evento);
 
-    Nivel pilha_[MENU_PROFUNDIDADE_MAX];
-    int nivel_ = 0;
-    bool editando_ = false;
-    const Item* vivo_ = nullptr;  // tela viva/interativa aberta (nullptr = mostrando lista)
-    char vivo_linhas_[MENU_LINHAS_VISIVEIS][MENU_TEXTO_MAX] = {};
-    int vivo_n_ = 0;
-    uint32_t agora_ = 0;
-    uint32_t t_vivo_ = 0;
-    uint32_t t_aviso_fim_ = 0;
+    NivelAberto pilha_niveis_[MENU_PROFUNDIDADE_MAXIMA];
+    int nivel_atual_ = 0;
+    bool editando_valor_ = false;
+    const Item* tela_aberta_ = nullptr;  // tela de texto aberta (nullptr = mostrando lista)
+    char linhas_da_tela_[MENU_LINHAS_POR_TELA][MENU_TAMANHO_TEXTO] = {};
+    int quantidade_linhas_da_tela_ = 0;
+    uint32_t agora_ms_ = 0;
+    uint32_t momento_ultima_atualizacao_tela_ms_ = 0;
+    uint32_t momento_fim_do_aviso_ms_ = 0;
     bool tem_aviso_ = false;
-    char aviso_[MENU_TEXTO_MAX] = {0};
+    char texto_do_aviso_[MENU_TAMANHO_TEXTO] = {0};
     Tela* tela_ = nullptr;
 };
 
