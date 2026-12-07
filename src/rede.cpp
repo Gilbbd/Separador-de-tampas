@@ -78,6 +78,30 @@ static void escolher_email(int indice)
     relatorio_nuvem_avisar_email_mudou();
 }
 
+// Para o menu do OLED: percorrer a lista de e-mails salvos e escolher um
+int rede_quantidade_emails_salvos()
+{
+    return quantidade_emails;
+}
+
+const char* rede_email_da_lista(int indice)
+{
+    return (indice >= 0 && indice < quantidade_emails) ? lista_emails[indice] : "";
+}
+
+void rede_escolher_email_da_lista(int indice)
+{
+    if (indice >= 0 && indice < quantidade_emails)
+    {
+        escolher_email(indice);  // salva na memória e manda para o Firebase
+    }
+}
+
+int rede_indice_email_escolhido()
+{
+    return indice_email_escolhido;
+}
+
 const char* rede_email_escolhido()
 {
     if (indice_email_escolhido >= 0 && indice_email_escolhido < quantidade_emails)

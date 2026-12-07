@@ -5,7 +5,7 @@
 //    /configuracao/email_destino  -> "quem@recebe.com"  (troque aqui ou pela página do ESP)
 //    /sessoes/<código>            -> {"email":"...","tempo_s":600,"metal":3,"peso_metal_g":6.9,
 //                                     "descartadas":2,"peso_descartadas_g":4.4,
-//                                     "cores":[{"nome":"Branca","n":10,"peso_g":22.0},...],
+//                                         "cores":[{"nome":"Branca","n":10,"peso_g":22.0},...],
 //                                     "hora":1764400000000}
 //
 //  Este script manda três tipos de e-mail:

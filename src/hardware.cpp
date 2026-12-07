@@ -252,7 +252,6 @@ bool encoder_botao_apertado()
 // =====================================================================
 static Adafruit_PWMServoDriver placa_servos(ENDERECO_I2C_SERVOS);
 static bool placa_servos_respondeu = false;
-static int pulso_atual_de_cada_canal[QUANTIDADE_CANAIS_SERVO];  // -1 = solto
 
 // Pergunta no I2C se existe alguém naquele endereço
 static bool dispositivo_responde_no_i2c(uint8_t endereco)
@@ -263,10 +262,6 @@ static bool dispositivo_responde_no_i2c(uint8_t endereco)
 
 static bool servos_iniciar()
 {
-    for (uint8_t canal = 0; canal < QUANTIDADE_CANAIS_SERVO; canal++)
-    {
-        pulso_atual_de_cada_canal[canal] = -1;
-    }
     placa_servos_respondeu = dispositivo_responde_no_i2c(ENDERECO_I2C_SERVOS);
     if (!placa_servos_respondeu)
     {
@@ -300,7 +295,6 @@ bool servo_mover_para_pulso(uint8_t canal, uint16_t pulso_us)
         pulso_us = SERVO_PULSO_MAXIMO_US;
     }
     placa_servos.writeMicroseconds(canal, pulso_us);
-    pulso_atual_de_cada_canal[canal] = pulso_us;
     return true;
 }
 
@@ -311,20 +305,6 @@ void servo_soltar(uint8_t canal)
         return;
     }
     placa_servos.setPWM(canal, 0, 4096);  // valor especial "sempre desligado": sem pulso
-    pulso_atual_de_cada_canal[canal] = -1;
-}
-
-void servo_soltar_todos()
-{
-    for (uint8_t canal = 0; canal < QUANTIDADE_CANAIS_SERVO; canal++)
-    {
-        servo_soltar(canal);
-    }
-}
-
-int servo_pulso_atual(uint8_t canal)
-{
-    return (canal < QUANTIDADE_CANAIS_SERVO) ? pulso_atual_de_cada_canal[canal] : -1;
 }
 
 // =====================================================================

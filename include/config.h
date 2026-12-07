@@ -207,15 +207,22 @@ static const char* const NOME_DO_DESTINO[QUANTIDADE_DESTINOS] = {
 #define RELATORIO_ATIVADO              1  // 0 = desliga todo o envio para a nuvem
 #define RELATORIO_ENVIAR_AO_PARAR      1  // 1 = envia sozinho quando a separação para
 #define FIREBASE_ENDERECO   "https://dbtcc-e8f3f-default-rtdb.firebaseio.com"
-// "Segredo do banco" do Firebase (Configurações do projeto > Contas de serviço >
-// Chaves secretas do banco de dados). Com ele, o banco pode ficar FECHADO para o
-// resto do mundo. Vazio = só funciona se as regras do banco estiverem abertas.
-#define FIREBASE_SEGREDO    ""
-// Endereço do Web App do Apps Script (Implantar > Nova implantação > App da Web).
-// Termina em "/exec". Vazio = não chama o gatilho (só grava no banco).
-#define GATILHO_APPS_SCRIPT_URL   ""
 // Senha simples combinada com o Apps Script, para ninguém de fora disparar e-mails.
 #define GATILHO_CHAVE             "tcc-tampas-2026"
+
+// O segredo do Firebase e o endereço do gatilho ficam no arquivo include/segredos.h,
+// que NÃO vai para o GitHub (está no .gitignore). Quem tiver o segredo do banco
+// pode apagar tudo nele, por isso ele não pode ficar público.
+// "__has_include" = se o arquivo existir, usa; se não existir, fica vazio.
+#if __has_include("segredos.h")
+#include "segredos.h"
+#endif
+#ifndef FIREBASE_SEGREDO
+#define FIREBASE_SEGREDO ""          // vazio = só funciona com as regras do banco abertas
+#endif
+#ifndef GATILHO_APPS_SCRIPT_URL
+#define GATILHO_APPS_SCRIPT_URL ""   // vazio = só grava no banco, não manda o e-mail na hora
+#endif
 
 #define PESO_MEDIO_TAMPA_PLASTICO_G 2.2f  // pesar 20 tampas e dividir por 20
 #define PESO_MEDIO_TAMPA_METAL_G    2.3f

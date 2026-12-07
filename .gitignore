@@ -1,3 +1,6 @@
 .pio/
 .vscode/
 *.d
+
+# Segredo do Firebase e endereço do gatilho (nunca publicar)
+include/segredos.h

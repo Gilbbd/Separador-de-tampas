@@ -50,7 +50,7 @@ Os pinos 34, 35, 36 e 39 são só de entrada e precisam de pull-up externo de 10
 1. Instalar o VS Code com a extensão PlatformIO.
 2. Abrir esta pasta. As bibliotecas são baixadas sozinhas (ver `platformio.ini`).
 3. Gravar: `pio run -t upload`. **Feche o Serial Monitor antes**: ele ocupa a porta COM. Se ficar em "Connecting...", segure o botão BOOT.
-4. Monitor serial: `pio device monitor` (115200). O comando `ajuda` lista os testes de bancada.
+4. Monitor serial: `pio device monitor` (115200). Os testes de bancada ficam no menu **Testes** do display.
 
 ## Estrutura
 
@@ -65,7 +65,6 @@ src/maquina.cpp          ajustes, mm <-> micropassos, calibração, classificaç
 src/interface.cpp        encoder, display OLED e árvore do menu
 src/rede.cpp             Wi-Fi do ESP32 e página de configuração (192.168.4.1)
 src/relatorio_nuvem.cpp  envio do relatório (Firebase + gatilho do e-mail), tarefa no núcleo 0
-src/bancada.cpp          comandos de teste pelo Serial Monitor
 lib/cor_math             matemática da cor
 lib/ui_logica            lógica do encoder e do menu
 docs/apps_script.gs      script do Google que envia os e-mails

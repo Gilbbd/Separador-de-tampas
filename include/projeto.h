@@ -10,7 +10,6 @@
 //    interface.cpp  encoder + display OLED + árvore do menu
 //    rede.cpp       Wi-Fi do ESP32 e a página de configuração (192.168.4.1)
 //    relatorio_nuvem.cpp  envio do relatório: Firebase + gatilho do e-mail
-//    bancada.cpp    comandos de teste digitados no Serial Monitor
 //    lib/cor_math   contas da cor;  lib/ui_logica  lógica do menu
 // =====================================================================
 #pragma once
@@ -51,8 +50,6 @@ bool encoder_botao_apertado();
 bool servos_estao_prontos();               // tenta iniciar a placa de novo se ela não respondeu
 bool servo_mover_para_pulso(uint8_t canal, uint16_t pulso_us);
 void servo_soltar(uint8_t canal);          // para de mandar pulso: o servo fica solto
-void servo_soltar_todos();
-int servo_pulso_atual(uint8_t canal);      // -1 = solto
 
 // --- Esteira (motor de passo; os pulsos são gerados pelo hardware do ESP32, com rampa) ---
 bool esteira_andar_micropassos(int32_t quantidade_micropassos);  // negativo = para trás
@@ -180,6 +177,10 @@ void rede_ligar_wifi_do_esp(bool ligar);
 bool rede_wifi_do_esp_ligado();
 int rede_aparelhos_conectados();
 const char* rede_email_escolhido();       // "" se nenhum foi escolhido
+int rede_quantidade_emails_salvos();      // e-mails cadastrados na página (lista)
+const char* rede_email_da_lista(int indice);
+void rede_escolher_email_da_lista(int indice);  // escolhe, salva e manda para o Firebase
+int rede_indice_email_escolhido();        // -1 = nenhum
 const char* rede_wifi_internet_nome();    // Wi-Fi com internet salvo pela página ("" = nenhum)
 const char* rede_wifi_internet_senha();
 
@@ -189,12 +190,7 @@ const char* rede_wifi_internet_senha();
 void relatorio_nuvem_iniciar();
 bool relatorio_nuvem_enviar_sessao();          // false se não deu para pedir o envio
 void relatorio_nuvem_avisar_email_mudou();     // grava o novo e-mail no Firebase no próximo contato
-bool relatorio_nuvem_esta_ocupado();
 void relatorio_nuvem_contagem_foi_zerada();
 const char* relatorio_nuvem_situacao();        // "Enviado!", "Erro: permissao"...
 
 // =====================================================================
-//  bancada.cpp
-// =====================================================================
-void bancada_iniciar();
-void bancada_loop();

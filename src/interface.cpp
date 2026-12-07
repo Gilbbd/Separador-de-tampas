@@ -421,15 +421,21 @@ static void acao_relatorio_no_serial()
 // ---------------------------------------------------------------------
 //  3.3) CALIBRAR CORES
 // ---------------------------------------------------------------------
+// Primeiro o usuário escolhe a COR no item "Cor"; depois os outros itens
+// (calibrar, apagar) trabalham com essa cor escolhida.
+static int32_t cor_escolhida = 0;  // 0 = Branca, 1 = Azul ... (ordem do NOME_DO_DESTINO, sem o Metal)
+static int32_t ler_cor_escolhida() { return cor_escolhida; }
+static void escrever_cor_escolhida(int32_t nova_cor) { cor_escolhida = nova_cor; }
+
 static char mensagem_calibracao[MENU_TAMANHO_TEXTO];
 
-// Tela de calibração de UMA cor: cada clique mede uma tampa
-static int tela_calibrar_uma_cor(int numero_cor, int evento, LinhasDaTela linhas)
+// Tela de calibração da cor escolhida: cada clique mede uma tampa
+static int tela_calibrar_cor(int evento, LinhasDaTela linhas, int)
 {
     if (evento == EVENTO_ENTRAR)
     {
         separacao_parar();  // calibra com a esteira parada
-        calibracao_comecar(numero_cor);
+        calibracao_comecar(cor_escolhida);
         led_iluminacao_ligar(true);
         snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "Ponha a tampa");
     }
@@ -441,21 +447,15 @@ static int tela_calibrar_uma_cor(int numero_cor, int evento, LinhasDaTela linhas
     {
         led_iluminacao_ligar(false);
     }
-    const char* nome_cor = NOME_DO_DESTINO[DESTINO_DA_COR(numero_cor)];
-    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "%s: %s", nome_cor, cor_esta_calibrada(numero_cor) ? "calibrada" : "sem calib.");
+    const char* nome_cor = NOME_DO_DESTINO[DESTINO_DA_COR(cor_escolhida)];
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "%s: %s", nome_cor,
+             cor_esta_calibrada(cor_escolhida) ? "calibrada" : "sem calib.");
     snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Amostra %d de %d", calibracao_amostras_ja_medidas(),
              AMOSTRAS_PARA_CALIBRAR_COR);
     snprintf(linhas[2], MENU_TAMANHO_TEXTO, "%s", mensagem_calibracao);
     snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Troque/gire a tampa");
     snprintf(linhas[4], MENU_TAMANHO_TEXTO, "e clique para medir");
     return 5;
-}
-
-// O menu precisa de uma função SEM o número da cor. O "template" cria
-// automaticamente uma cópia da função para cada cor: tela_calibrar_cor<0>, <1>...
-template <int NUMERO_COR> static int tela_calibrar_cor(int evento, LinhasDaTela linhas, int)
-{
-    return tela_calibrar_uma_cor(NUMERO_COR, evento, linhas);
 }
 
 // Testar leitura: mede a tampa sob o sensor e mostra a decisão (não mexe na esteira)
@@ -500,45 +500,21 @@ static int tela_situacao_das_cores(int, LinhasDaTela linhas, int)
     return 5;
 }
 
-// Apagar a calibração de uma cor: girar escolhe, dois cliques apagam
-static int cor_para_apagar = 0;
-static bool esperando_confirmar_apagar = false;
-
-static int tela_apagar_cor(int evento, LinhasDaTela linhas, int)
+// Apaga a calibração da cor escolhida. Pede um 2º clique em até 3 segundos,
+// para não apagar sem querer.
+static void acao_apagar_cor_escolhida()
 {
-    if (evento == EVENTO_ENTRAR)
+    static uint32_t momento_primeiro_clique_ms = 0;  // "static": lembra entre um clique e outro
+    const bool segundo_clique = momento_primeiro_clique_ms != 0 && millis() - momento_primeiro_clique_ms < 3000;
+    if (!segundo_clique)
     {
-        cor_para_apagar = 0;
-        esperando_confirmar_apagar = false;
-        snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "clique 2x: apaga");
+        momento_primeiro_clique_ms = millis();
+        menu.mostrar_aviso("Clique de novo:apaga", 3000);
+        return;
     }
-    else if (evento == EVENTO_DIREITA || evento == EVENTO_ESQUERDA)
-    {
-        // Girar troca a cor (dá a volta: depois da última vem a primeira)
-        const int passo = (evento == EVENTO_DIREITA) ? 1 : QUANTIDADE_CORES - 1;
-        cor_para_apagar = (cor_para_apagar + passo) % QUANTIDADE_CORES;
-        esperando_confirmar_apagar = false;
-        snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "clique 2x: apaga");
-    }
-    else if (evento == EVENTO_CLIQUE)
-    {
-        if (!esperando_confirmar_apagar)
-        {
-            esperando_confirmar_apagar = true;  // 1º clique: pede confirmação
-            snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "Clique de novo!");
-        }
-        else
-        {
-            calibracao_apagar_cor(cor_para_apagar);  // 2º clique: apaga
-            esperando_confirmar_apagar = false;
-            snprintf(mensagem_calibracao, sizeof(mensagem_calibracao), "Apagada.");
-        }
-    }
-    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Gire para escolher:");
-    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "> %s (%s)", NOME_DO_DESTINO[DESTINO_DA_COR(cor_para_apagar)],
-             cor_esta_calibrada(cor_para_apagar) ? "ok" : "--");
-    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "%s", mensagem_calibracao);
-    return 3;
+    momento_primeiro_clique_ms = 0;
+    calibracao_apagar_cor(cor_escolhida);
+    menu.mostrar_aviso("Cor apagada");
 }
 
 // ---------------------------------------------------------------------
@@ -557,45 +533,51 @@ static void escrever_ir1_ate_leitor(int32_t v) { ajustes.distancia_ir1_ate_leito
 static int32_t ler_leitor_ate_fim()            { return ajustes.distancia_leitor_ate_fim_mm; }
 static void escrever_leitor_ate_fim(int32_t v) { ajustes.distancia_leitor_ate_fim_mm = v; }
 
-// Desviador de cada destino (DESTINO = 0 metal, 1..6 cores). O template cria uma
-// cópia destas funções para cada destino. Ao mudar um pulso, o servo já vai
-// para a posição: dá para ajustar olhando o desviador.
-static void mover_servo_do_destino(int destino, int32_t pulso_us)
+// Desviadores: primeiro o usuário escolhe o DESTINO (Metal, Branca, Azul...) no
+// item "Destino"; os itens de baixo mostram e mudam os ajustes desse destino.
+static int32_t destino_em_edicao = 0;  // 0 = Metal, 1 = Branca ... 6 = Amarela
+static int32_t ler_destino_em_edicao() { return destino_em_edicao; }
+static void escrever_destino_em_edicao(int32_t novo_destino) { destino_em_edicao = novo_destino; }
+
+// Leva o servo do destino em edição até o pulso dado (para ajustar olhando o desviador)
+static void mover_servo_em_edicao(int32_t pulso_us)
 {
     if (!maquina_em_emergencia() && servos_estao_prontos())
     {
-        servo_mover_para_pulso((uint8_t)ajustes.canal_servo_do_destino[destino], (uint16_t)pulso_us);
+        servo_mover_para_pulso((uint8_t)ajustes.canal_servo_do_destino[destino_em_edicao], (uint16_t)pulso_us);
     }
 }
-template <int DESTINO> static int32_t ler_canal_servo()            { return ajustes.canal_servo_do_destino[DESTINO]; }
-template <int DESTINO> static void escrever_canal_servo(int32_t v) { ajustes.canal_servo_do_destino[DESTINO] = v; }
-template <int DESTINO> static int32_t ler_distancia_desviador()    { return ajustes.distancia_leitor_ate_desviador_mm[DESTINO]; }
-template <int DESTINO> static void escrever_distancia_desviador(int32_t v)
+
+static int32_t ler_canal_servo() { return ajustes.canal_servo_do_destino[destino_em_edicao]; }
+static void escrever_canal_servo(int32_t v) { ajustes.canal_servo_do_destino[destino_em_edicao] = v; }
+
+static int32_t ler_distancia_desviador() { return ajustes.distancia_leitor_ate_desviador_mm[destino_em_edicao]; }
+static void escrever_distancia_desviador(int32_t v) { ajustes.distancia_leitor_ate_desviador_mm[destino_em_edicao] = v; }
+
+static int32_t ler_pulso_repouso() { return ajustes.pulso_servo_repouso_us[destino_em_edicao]; }
+static void escrever_pulso_repouso(int32_t v)
 {
-    ajustes.distancia_leitor_ate_desviador_mm[DESTINO] = v;
+    ajustes.pulso_servo_repouso_us[destino_em_edicao] = v;
+    mover_servo_em_edicao(v);  // o servo acompanha enquanto gira o encoder
 }
-template <int DESTINO> static int32_t ler_pulso_repouso() { return ajustes.pulso_servo_repouso_us[DESTINO]; }
-template <int DESTINO> static void escrever_pulso_repouso(int32_t v)
+
+static int32_t ler_pulso_desvio() { return ajustes.pulso_servo_desvio_us[destino_em_edicao]; }
+static void escrever_pulso_desvio(int32_t v)
 {
-    ajustes.pulso_servo_repouso_us[DESTINO] = v;
-    mover_servo_do_destino(DESTINO, v);
+    ajustes.pulso_servo_desvio_us[destino_em_edicao] = v;
+    mover_servo_em_edicao(v);
 }
-template <int DESTINO> static int32_t ler_pulso_desvio() { return ajustes.pulso_servo_desvio_us[DESTINO]; }
-template <int DESTINO> static void escrever_pulso_desvio(int32_t v)
-{
-    ajustes.pulso_servo_desvio_us[DESTINO] = v;
-    mover_servo_do_destino(DESTINO, v);
-}
-template <int DESTINO> static void acao_testar_desviador()
+
+// Atravessa o desviador na esteira e volta, para conferir as duas posições
+static void acao_testar_desviador()
 {
     if (!livre_para_testar() || !servos_estao_prontos())
     {
         return;
     }
-    const uint8_t canal = (uint8_t)ajustes.canal_servo_do_destino[DESTINO];
-    servo_mover_para_pulso(canal, (uint16_t)ajustes.pulso_servo_desvio_us[DESTINO]);   // atravessa a esteira
+    mover_servo_em_edicao(ajustes.pulso_servo_desvio_us[destino_em_edicao]);   // atravessa a esteira
     delay(600);
-    servo_mover_para_pulso(canal, (uint16_t)ajustes.pulso_servo_repouso_us[DESTINO]);  // volta
+    mover_servo_em_edicao(ajustes.pulso_servo_repouso_us[destino_em_edicao]);  // volta
     menu.mostrar_aviso("Desviador testado");
 }
 
@@ -876,22 +858,48 @@ static void escrever_motor_cc(int32_t v)
     }
 }
 
-static void acao_varredura_i2c()
+// Pergunta no I2C se tem alguém naquele endereço (0 = respondeu)
+static bool endereco_responde(uint8_t endereco)
 {
-    Serial.println("\n[I2C] Varredura:");
-    int encontrados = 0;
+    Wire.beginTransmission(endereco);
+    return Wire.endTransmission() == 0;
+}
+
+// Tela viva: mostra cada placa I2C e se ela está respondendo (atualiza sozinha,
+// então dá para mexer nos fios e ver na hora quando a placa aparece)
+static int tela_varredura_i2c(int, LinhasDaTela linhas, int)
+{
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Display 0x3C: %s", endereco_responde(ENDERECO_I2C_OLED) ? "OK" : "FALTA");
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Cor     0x39: %s",
+             endereco_responde(ENDERECO_I2C_SENSOR_COR) ? "OK" : "FALTA");
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Servos  0x40: %s", endereco_responde(ENDERECO_I2C_SERVOS) ? "OK" : "FALTA");
+    // Conta qualquer outro endereço que responda (ex.: 0x70 do PCA9685, ou um jumper de endereço mudado)
+    int outros_encontrados = 0;
+    int primeiro_outro = -1;
     for (uint8_t endereco = 1; endereco < 127; endereco++)
     {
-        Wire.beginTransmission(endereco);
-        if (Wire.endTransmission() == 0)  // 0 = alguém respondeu neste endereço
+        const bool e_conhecido = endereco == ENDERECO_I2C_OLED || endereco == ENDERECO_I2C_SENSOR_COR ||
+                                 endereco == ENDERECO_I2C_SERVOS;
+        if (!e_conhecido && endereco_responde(endereco))
         {
-            Serial.printf("  0x%02X\n", endereco);
-            encontrados++;
+            outros_encontrados++;
+            if (primeiro_outro < 0)
+            {
+                primeiro_outro = endereco;
+            }
         }
     }
-    char texto[MENU_TAMANHO_TEXTO];
-    snprintf(texto, sizeof(texto), "I2C: %d achados", encontrados);
-    menu.mostrar_aviso(texto, 3000);
+    if (outros_encontrados == 0)
+    {
+        snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Outros: nenhum");
+    }
+    else
+    {
+        snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Outros: %d (0x%02X)", outros_encontrados & 0x7F,
+                 primeiro_outro & 0x7F);
+    }
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "0x70 = PCA tambem");
+    return 5;
 }
 
 static void acao_parar_tudo()
@@ -961,12 +969,64 @@ static int tela_email_escolhido(int, LinhasDaTela linhas, int)
     return linha;
 }
 
+// Trocar o e-mail pelo OLED: gira para ver os e-mails salvos na página, clique escolhe.
+// (Para CADASTRAR um e-mail novo é preciso a página: digitar no encoder seria lento demais.)
+static int email_mostrado_na_tela = 0;
+
+static int tela_trocar_email(int evento, LinhasDaTela linhas, int)
+{
+    const int quantidade = rede_quantidade_emails_salvos();
+    if (quantidade == 0)
+    {
+        snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Nenhum e-mail salvo.");
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Cadastre na pagina");
+        snprintf(linhas[2], MENU_TAMANHO_TEXTO, "192.168.4.1");
+        return 3;
+    }
+    if (evento == EVENTO_ENTRAR)
+    {
+        // Começa mostrando o e-mail que já está escolhido
+        email_mostrado_na_tela = rede_indice_email_escolhido() >= 0 ? rede_indice_email_escolhido() : 0;
+    }
+    else if (evento == EVENTO_DIREITA)
+    {
+        email_mostrado_na_tela = (email_mostrado_na_tela + 1) % quantidade;  // depois do último volta ao 1º
+    }
+    else if (evento == EVENTO_ESQUERDA)
+    {
+        email_mostrado_na_tela = (email_mostrado_na_tela + quantidade - 1) % quantidade;
+    }
+    else if (evento == EVENTO_CLIQUE)
+    {
+        rede_escolher_email_da_lista(email_mostrado_na_tela);
+        menu.mostrar_aviso("E-mail escolhido!");
+    }
+    if (email_mostrado_na_tela >= quantidade)
+    {
+        email_mostrado_na_tela = 0;  // um e-mail foi apagado na página enquanto a tela estava aberta
+    }
+
+    const bool e_o_escolhido = (email_mostrado_na_tela == rede_indice_email_escolhido());
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "E-mail %d de %d %s", (email_mostrado_na_tela + 1) % 10,
+             quantidade % 10, e_o_escolhido ? "[ATUAL]" : "");  // "% 10": a lista tem no máximo 5
+    // O e-mail pode ser maior que a tela: quebra em pedaços de 21 letras (até 3 linhas)
+    const char* email = rede_email_da_lista(email_mostrado_na_tela);
+    const int tamanho_email = (int)strlen(email);
+    int linha = 1;
+    for (int inicio = 0; inicio < tamanho_email && linha < 4; inicio += 21, linha++)
+    {
+        snprintf(linhas[linha], MENU_TAMANHO_TEXTO, "%.21s", email + inicio);
+    }
+    snprintf(linhas[linha], MENU_TAMANHO_TEXTO, "%s", e_o_escolhido ? "(ja e o escolhido)" : "Clique p/ escolher");
+    return linha + 1;
+}
+
 // =====================================================================
 //  4) A ÁRVORE DO MENU
 //  Cada lista abaixo é uma "tela" do menu. Um item_submenu abre outra lista.
 //  Para entender o menu, comece pelo MENU_PRINCIPAL (no fim) e vá subindo.
 // =====================================================================
-static_assert(QUANTIDADE_CORES == 6, "As listas abaixo têm 6 cores: ajuste MENU_CALIBRAR e MENU_DESVIADORES");
+
 
 static const Item MENU_SEPARAR[] = {
     item_acao("Iniciar", acao_iniciar_separacao),
@@ -981,49 +1041,29 @@ static const Item MENU_RESULTADOS[] = {
     item_acao("Zerar contagem", acao_zerar_contagem),
 };
 
-// Os itens do desviador de um destino: qual servo, a distância e as duas posições.
-// (a macro só evita escrever a mesma lista 7 vezes; D = 0 metal, 1..6 cores)
-#define ITENS_DO_DESVIADOR(D)                                                                                      \
-    item_valor("Servo canal", ler_canal_servo<D>, escrever_canal_servo<D>, 0, QUANTIDADE_CANAIS_SERVO - 1, 1),     \
-        item_valor("Distancia mm", ler_distancia_desviador<D>, escrever_distancia_desviador<D>, 0, 3000, 5),       \
-        item_valor("Repouso us", ler_pulso_repouso<D>, escrever_pulso_repouso<D>, SERVO_PULSO_MINIMO_US,           \
-                   SERVO_PULSO_MAXIMO_US, 10),                                                                     \
-        item_valor("Desvio us", ler_pulso_desvio<D>, escrever_pulso_desvio<D>, SERVO_PULSO_MINIMO_US,              \
-                   SERVO_PULSO_MAXIMO_US, 10),                                                                     \
-        item_acao("Testar desvio", acao_testar_desviador<D>), item_acao("Salvar ajustes", acao_salvar_ajustes)
+// Nomes para os itens de escolha
+static const char* const NOMES_NAO_SIM[] = {"nao", "sim"};
+static const char* const* const NOMES_DAS_CORES = NOME_DO_DESTINO + 1;  // pula o "Metal": começa em "Branca"
 
-// Calibrar cores > <cor>: calibra a cor E ajusta o servo dela no mesmo lugar.
-// A cor C (0..5) vai para o destino C+1 (o destino 0 é o metal).
-#define ITENS_DA_COR(C) {item_tela("Calibrar 8 tampas", tela_calibrar_cor<C>), ITENS_DO_DESVIADOR((C) + 1)}
-static const Item ITENS_COR_0[] = ITENS_DA_COR(0);
-static const Item ITENS_COR_1[] = ITENS_DA_COR(1);
-static const Item ITENS_COR_2[] = ITENS_DA_COR(2);
-static const Item ITENS_COR_3[] = ITENS_DA_COR(3);
-static const Item ITENS_COR_4[] = ITENS_DA_COR(4);
-static const Item ITENS_COR_5[] = ITENS_DA_COR(5);
-
+// Calibrar cores: escolha a cor no 1º item e use os outros
 static const Item MENU_CALIBRAR[] = {
-    item_submenu(NOME_DO_DESTINO[1], ITENS_COR_0),  item_submenu(NOME_DO_DESTINO[2], ITENS_COR_1),
-    item_submenu(NOME_DO_DESTINO[3], ITENS_COR_2),  item_submenu(NOME_DO_DESTINO[4], ITENS_COR_3),
-    item_submenu(NOME_DO_DESTINO[5], ITENS_COR_4),  item_submenu(NOME_DO_DESTINO[6], ITENS_COR_5),
-    item_tela("Testar leitura", tela_testar_leitura), item_vivo("Situacao", tela_situacao_das_cores),
-    item_tela("Apagar uma cor", tela_apagar_cor),
+    item_escolha("Cor", ler_cor_escolhida, escrever_cor_escolhida, NOMES_DAS_CORES, QUANTIDADE_CORES),
+    item_tela("Calibrar 8 tampas", tela_calibrar_cor),
+    item_tela("Testar leitura", tela_testar_leitura),
+    item_vivo("Situacao", tela_situacao_das_cores),
+    item_acao("Apagar esta cor", acao_apagar_cor_escolhida),
 };
 
-// Ajustes > Servos e desvios > <destino>: os mesmos itens, sem calibrar (inclui o metal)
-static const Item ITENS_DESVIADOR_0[] = {ITENS_DO_DESVIADOR(0)};
-static const Item ITENS_DESVIADOR_1[] = {ITENS_DO_DESVIADOR(1)};
-static const Item ITENS_DESVIADOR_2[] = {ITENS_DO_DESVIADOR(2)};
-static const Item ITENS_DESVIADOR_3[] = {ITENS_DO_DESVIADOR(3)};
-static const Item ITENS_DESVIADOR_4[] = {ITENS_DO_DESVIADOR(4)};
-static const Item ITENS_DESVIADOR_5[] = {ITENS_DO_DESVIADOR(5)};
-static const Item ITENS_DESVIADOR_6[] = {ITENS_DO_DESVIADOR(6)};
-
+// Ajustes > Servos e desvios: escolha o destino no 1º item e ajuste o desviador dele
 static const Item MENU_DESVIADORES[] = {
-    item_submenu(NOME_DO_DESTINO[0], ITENS_DESVIADOR_0), item_submenu(NOME_DO_DESTINO[1], ITENS_DESVIADOR_1),
-    item_submenu(NOME_DO_DESTINO[2], ITENS_DESVIADOR_2), item_submenu(NOME_DO_DESTINO[3], ITENS_DESVIADOR_3),
-    item_submenu(NOME_DO_DESTINO[4], ITENS_DESVIADOR_4), item_submenu(NOME_DO_DESTINO[5], ITENS_DESVIADOR_5),
-    item_submenu(NOME_DO_DESTINO[6], ITENS_DESVIADOR_6),
+    item_escolha("Destino", ler_destino_em_edicao, escrever_destino_em_edicao, NOME_DO_DESTINO,
+                 QUANTIDADE_DESVIADORES),
+    item_valor("Servo canal", ler_canal_servo, escrever_canal_servo, 0, QUANTIDADE_CANAIS_SERVO - 1, 1),
+    item_valor("Distancia mm", ler_distancia_desviador, escrever_distancia_desviador, 0, 3000, 5),
+    item_valor("Repouso us", ler_pulso_repouso, escrever_pulso_repouso, SERVO_PULSO_MINIMO_US, SERVO_PULSO_MAXIMO_US, 10),
+    item_valor("Desvio us", ler_pulso_desvio, escrever_pulso_desvio, SERVO_PULSO_MINIMO_US, SERVO_PULSO_MAXIMO_US, 10),
+    item_acao("Testar desvio", acao_testar_desviador),
+    item_acao("Salvar ajustes", acao_salvar_ajustes),
 };
 
 // Ajustes > Rolo da esteira. O raio aparece com uma casa decimal (175 -> "17.5")
@@ -1057,7 +1097,7 @@ static const Item MENU_TESTE_SERVOS[] = {
 };
 
 static const Item MENU_TESTE_ESTEIRA[] = {
-    item_valor("Energizar", ler_motor_energizado, escrever_motor_energizado, 0, 1, 1),
+    item_escolha("Energizar", ler_motor_energizado, escrever_motor_energizado, NOMES_NAO_SIM, 2),
     item_valor("Distancia mm", ler_distancia_teste, escrever_distancia_teste, 5, 500, 5),
     item_acao("Andar", acao_esteira_andar),
     item_acao("Voltar", acao_esteira_voltar),
@@ -1073,19 +1113,20 @@ static const Item MENU_TESTE_PWM[] = {
 static const Item MENU_TESTES[] = {
     item_vivo("Entradas", tela_entradas),
     item_vivo("AS7341 ao vivo", tela_sensor_cor_ao_vivo),
-    item_valor("LED", ler_led, escrever_led, 0, 1, 1),
+    item_escolha("LED", ler_led, escrever_led, NOMES_NAO_SIM, 2),
     item_valor("Ganho AS7341", ler_ganho, escrever_ganho, 0, 10, 1),
     item_submenu("Servos", MENU_TESTE_SERVOS),
     item_submenu("Esteira", MENU_TESTE_ESTEIRA),
     item_submenu("Saidas PWM", MENU_TESTE_PWM),
-    item_acao("Varredura I2C", acao_varredura_i2c),
+    item_vivo("Varredura I2C", tela_varredura_i2c),
     item_acao("Parar tudo", acao_parar_tudo),
 };
 
 static const Item MENU_WIFI[] = {
-    item_valor("Wi-Fi ligado", ler_wifi_ligado, escrever_wifi_ligado, 0, 1, 1),
+    item_escolha("Wi-Fi ligado", ler_wifi_ligado, escrever_wifi_ligado, NOMES_NAO_SIM, 2),
     item_vivo("Como conectar", tela_como_conectar),
     item_vivo("E-mail escolhido", tela_email_escolhido),
+    item_tela("Trocar e-mail", tela_trocar_email),
     item_acao("Enviar relatorio", acao_enviar_relatorio),
     item_vivo("Situacao do envio", tela_situacao_do_envio),
 };

@@ -133,31 +133,42 @@ struct Item
     FuncaoEscreverValor escrever;   // VALOR
     int32_t minimo, maximo, passo;  // VALOR: limites e quanto muda por clique
     int casas_decimais;             // VALOR: 1 = mostra 175 como "17.5"
+    const char* const* nomes;       // VALOR: se não for nulo, mostra nomes[valor] em vez do número
     FuncaoTela tela;                // VIVO e TELA
 };
 
-// Funções que montam os itens (deixam a árvore em interface.cpp fácil de ler)
+// Funções que montam os itens (deixam a árvore em interface.cpp fácil de ler).
+// O "N" do item_submenu é a quantidade de filhos: o compilador conta sozinho.
 template <int N> constexpr Item item_submenu(const char* titulo, const Item (&filhos)[N])
 {
-    return Item{titulo, ITEM_SUBMENU, filhos, N, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr};
+    return Item{titulo, ITEM_SUBMENU, filhos, N, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, nullptr};
 }
 constexpr Item item_acao(const char* titulo, FuncaoAcao acao)
 {
-    return Item{titulo, ITEM_ACAO, nullptr, 0, acao, nullptr, nullptr, 0, 0, 0, 0, nullptr};
+    return Item{titulo, ITEM_ACAO, nullptr, 0, acao, nullptr, nullptr, 0, 0, 0, 0, nullptr, nullptr};
 }
+// Número que se muda girando
 constexpr Item item_valor(const char* titulo, FuncaoLerValor ler, FuncaoEscreverValor escrever, int32_t minimo,
                           int32_t maximo, int32_t passo, int casas_decimais = 0)
 {
     return Item{titulo, ITEM_VALOR, nullptr, 0, nullptr, ler, escrever, minimo, maximo, passo, casas_decimais,
+                nullptr, nullptr};
+}
+// Escolha numa lista de nomes (ex.: {"nao", "sim"} ou os nomes das cores). O valor
+// guardado é a posição na lista (0, 1, 2...), mas a tela mostra o nome.
+constexpr Item item_escolha(const char* titulo, FuncaoLerValor ler, FuncaoEscreverValor escrever,
+                            const char* const* nomes, int quantidade_nomes)
+{
+    return Item{titulo, ITEM_VALOR, nullptr, 0, nullptr, ler, escrever, 0, quantidade_nomes - 1, 1, 0, nomes,
                 nullptr};
 }
 constexpr Item item_vivo(const char* titulo, FuncaoTela tela)
 {
-    return Item{titulo, ITEM_VIVO, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, tela};
+    return Item{titulo, ITEM_VIVO, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, tela};
 }
 constexpr Item item_tela(const char* titulo, FuncaoTela tela)
 {
-    return Item{titulo, ITEM_TELA, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, tela};
+    return Item{titulo, ITEM_TELA, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, tela};
 }
 
 class Menu

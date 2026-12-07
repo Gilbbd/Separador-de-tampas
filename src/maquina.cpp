@@ -714,6 +714,7 @@ void contagem_zerar()
     relatorio_nuvem_contagem_foi_zerada();  // o relatório também recomeça do zero
 }
 
+
 void relatorio_imprimir_no_serial()
 {
     const uint32_t total = contagem_total();

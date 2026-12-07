@@ -428,7 +428,16 @@ void Menu::redesenhar()
     const char* valor_para_mostrar = nullptr;  // só itens VALOR mostram um número
     if (item.tipo == ITEM_VALOR)
     {
-        formatar_valor(item.ler ? item.ler() : 0, item.casas_decimais, texto_valor, sizeof(texto_valor));
+        const int32_t valor = item.ler ? item.ler() : 0;
+        const bool tem_nome_para_mostrar = item.nomes != nullptr && valor >= item.minimo && valor <= item.maximo;
+        if (tem_nome_para_mostrar)
+        {
+            snprintf(texto_valor, sizeof(texto_valor), "%s", item.nomes[valor]);  // ex.: "Branca" em vez de 1
+        }
+        else
+        {
+            formatar_valor(valor, item.casas_decimais, texto_valor, sizeof(texto_valor));
+        }
         valor_para_mostrar = texto_valor;
     }
     // Rodapé: diz o que o botão faz agora ("seg" = segure o botão)

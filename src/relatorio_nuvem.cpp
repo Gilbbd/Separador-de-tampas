@@ -162,12 +162,34 @@ static bool chamar_gatilho_do_email(const char* codigo_sessao)
                       "&sessao=" + codigo_sessao;
     String resposta;
     const int codigo = fazer_pedido_https("GET", endereco, "", resposta);
-    // 200 = respondeu "ok". 302 = o redirecionamento falhou, mas o script já rodou no 1º pedido.
-    if (codigo == 200 || codigo == 302)
+    // 302 = o redirecionamento falhou, mas o script já rodou no 1º pedido: conta como enviado
+    if (codigo == 302)
     {
         return true;
     }
-    situacao_atual = "Erro: gatilho";
+    if (codigo != 200)
+    {
+        situacao_atual = "Erro: gatilho";  // endereço /exec errado ou implantação sem "Qualquer pessoa"
+        return false;
+    }
+    // Código 200: o script respondeu. Agora confere O QUE ele respondeu.
+    resposta.trim();
+    if (resposta == "ok")
+    {
+        return true;
+    }
+    if (resposta == "sem destino")
+    {
+        situacao_atual = "Erro: sem e-mail no banco";  // escolha o e-mail na página
+    }
+    else if (resposta == "chave errada")
+    {
+        situacao_atual = "Erro: chave do gatilho";  // GATILHO_CHAVE diferente da CHAVE_GATILHO do script
+    }
+    else
+    {
+        situacao_atual = "Erro: resposta do script";
+    }
     return false;
 }
 
@@ -292,6 +314,13 @@ void relatorio_nuvem_iniciar()
         situacao_atual = "Envio desligado";
         return;
     }
+    // Se já existe um e-mail escolhido (salvo na memória), manda ele para o banco no
+    // próximo envio. Garante que o banco tenha o e-mail mesmo se uma tentativa anterior
+    // falhou (sem internet, segredo errado...). rede_iniciar() roda antes, então ele já foi carregado.
+    if (rede_email_escolhido()[0] != '\0')
+    {
+        email_precisa_ir_para_banco = true;
+    }
     // Cria a tarefa: nome, tamanho da memória, prioridade 1 (baixa), núcleo 0
     xTaskCreatePinnedToCore(tarefa_enviar_relatorio, "relatorio", RELATORIO_MEMORIA_DA_TAREFA, nullptr, 1,
                             &tarefa_de_envio, 0);
@@ -367,11 +396,6 @@ void relatorio_nuvem_avisar_email_mudou()
 {
     email_precisa_ir_para_banco = true;  // fica marcado até conseguir gravar
     acordar_tarefa();                    // tenta já; se não der, vai junto no próximo envio
-}
-
-bool relatorio_nuvem_esta_ocupado()
-{
-    return tarefa_esta_ocupada;
 }
 
 void relatorio_nuvem_contagem_foi_zerada()

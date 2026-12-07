@@ -15,7 +15,7 @@ void setup()
     // 1) Antes de tudo: saídas em estado seguro (motor solto, vibração e LED desligados)
     hardware_colocar_em_estado_seguro();
 
-    // 2) Serial Monitor, para mensagens e comandos de teste
+    // 2) Serial Monitor, para as mensagens do programa
     Serial.begin(VELOCIDADE_SERIAL);
     delay(300);  // dá tempo do Serial Monitor conectar
 
@@ -29,16 +29,14 @@ void setup()
     rede_iniciar();             // Wi-Fi do ESP32 e página de configuração
     relatorio_nuvem_iniciar();  // tarefa de envio do relatório (núcleo 0)
     interface_iniciar();        // encoder + display + menu
-    bancada_iniciar();          // comandos pelo Serial
 }
 
 // loop(): roda sem parar, milhares de vezes por segundo.
 // Cada função faz um pedaço pequeno e volta logo (nenhuma fica esperando),
-// por isso as quatro parecem rodar "ao mesmo tempo".
+// por isso as três parecem rodar "ao mesmo tempo".
 void loop()
 {
     maquina_loop();    // emergência e ciclo da separação
     interface_loop();  // encoder e display
     rede_loop();       // página de configuração
-    bancada_loop();    // comandos digitados no Serial
 }
