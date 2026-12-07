@@ -42,7 +42,7 @@
 #define PINO_BOTAO_EMERGENCIA 39  // botão de emergência normalmente fechado (NF)
 
 // --- Sensores infravermelhos (IR) de presença de tampa ---
-// O IR1 fica ANTES do sensor de cor: é ele que avisa que uma tampa chegou.
+// Quais deles são o IR de ENTRADA e o de SAÍDA se escolhe no menu (Ajustes > Sensores IR).
 #define PINO_SENSOR_IR_1 35  // sem pull-up interno (usa o resistor da placa)
 #define PINO_SENSOR_IR_2 36  // sem pull-up interno (usa o resistor da placa)
 #define PINO_SENSOR_IR_3 16  // tem pull-up interno
@@ -133,29 +133,39 @@ static const char* const NOME_DO_DESTINO[QUANTIDADE_DESTINOS] = {
 #define SERVO_PULSO_MINIMO_US     500       // limites de segurança do pulso
 #define SERVO_PULSO_MAXIMO_US     2500
 #define SERVO_PULSO_CENTRO_US     1500
-#define SERVO_PULSO_REPOUSO_PADRAO_US 1500  // (menu) desviador fora da esteira (tampa passa reto)
-#define SERVO_PULSO_DESVIO_PADRAO_US  2100  // (menu) desviador atravessado (tampa cai na caixa)
+#define SERVO_PULSO_FECHADO_PADRAO_US 1500  // (menu) desviador FECHADO: fora da esteira, a tampa passa reto
+#define SERVO_PULSO_ABERTO_PADRAO_US  2100  // (menu) desviador ABERTO: atravessa a esteira, a tampa cai na caixa
 
 // =====================================================================
 //  6) CICLO DE SEPARAÇÃO (valores padrão; o menu Ajustes muda e salva)
 //
-//   alimentador -> [IR1] -> leitor (cor + metal) -> desviadores -> fim
-//                   |<-- A -->|<--------- B[k] -------->|
-//   A = distância do IR1 até o centro do leitor
+//   alimentador -> [IR entrada] -> leitor (cor + metal) -> desviadores -> [IR saída] -> fim
+//                        |<--- A --->|<--------- B[k] -------->|
+//   A = distância do IR de entrada até o centro do leitor
 //   B = distância do leitor até o desviador de cada destino
+//
+//   IR de entrada (obrigatório): avisa que uma tampa chegou, para a esteira
+//                 levar a tampa até o leitor e parar.
+//   IR de saída (opcional): conta as tampas que chegaram ao fim da esteira.
+//                 Só as "Indefinidas" deveriam chegar lá; se chegar mais,
+//                 algum desviador não desviou (falha de desvio).
 // =====================================================================
 #define PADRAO_VELOCIDADE_ESTEIRA_MM_S       40   // (menu) velocidade da esteira separando
-#define PADRAO_DISTANCIA_IR1_ATE_LEITOR_MM   30   // (menu) distância A
+#define PADRAO_SENSOR_IR_ENTRADA             1    // (menu) número do IR de entrada (1 a 4)
+#define PADRAO_SENSOR_IR_SAIDA               0    // (menu) número do IR de saída (0 = não usa)
+#define PADRAO_DISTANCIA_IR_ENTRADA_ATE_LEITOR_MM 30  // (menu) distância A
 #define PADRAO_DISTANCIA_ATE_1O_DESVIADOR_MM 120  // (menu) leitor -> 1º desviador (metal)
 #define PADRAO_DISTANCIA_ENTRE_DESVIADORES_MM 60  // (menu) espaço entre um desviador e o próximo
 #define PADRAO_DISTANCIA_LEITOR_ATE_FIM_MM   600  // (menu) leitor -> fim da esteira
 #define PADRAO_POTENCIA_VIBRACAO_PERCENTUAL  60   // (menu) força da vibração do alimentador
 
-#define DESVIADOR_ABRE_ANTES_MM        15   // o desviador atravessa 15 mm ANTES da tampa chegar
-#define DESVIADOR_FECHA_DEPOIS_MM      45   // e volta quando a tampa passou 45 mm dele
+#define DESVIADOR_ABRE_ANTES_MM        15   // o desviador abre 15 mm ANTES da tampa chegar
+#define DESVIADOR_FECHA_DEPOIS_MM      45   // e fecha quando a tampa passou 45 mm dele
 #define ESPACO_MINIMO_ENTRE_TAMPAS_MM  70   // o alimentador só solta outra tampa depois disso
 #define TEMPO_TAMPA_ASSENTAR_MS        150  // espera a tampa parar de balançar antes de ler
 #define MAXIMO_TAMPAS_NA_ESTEIRA       12   // tamanho da fila de tampas sendo rastreadas
+#define IR_SAIDA_IGNORA_REPETICAO_MM   30   // a mesma tampa só conta 1 vez: ignora o IR de saída
+                                            // até a esteira andar isto depois de uma contagem
 
 // =====================================================================
 //  7) SENSOR DE COR AS7341 E CLASSIFICAÇÃO

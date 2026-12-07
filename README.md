@@ -37,6 +37,8 @@ A máquina separa tampas plásticas de garrafa por cor, usando o sensor espectra
 
 Os pinos 34, 35, 36 e 39 são só de entrada e precisam de pull-up externo de 10 kΩ.
 
+Qual IR é o de **entrada** (antes do leitor, obrigatório) e qual é o de **saída** (fim da esteira, opcional) se escolhe em **Ajustes > Sensores IR**. Os pontos **Fechado** e **Aberto** de cada servo ficam em **Ajustes > Servos e desvios**.
+
 ### Motor de passo (TB6600)
 
 - PUL+, DIR+ e ENA+ nos GPIO 26, 27 e 25; PUL-, DIR- e ENA- no GND do ESP32.

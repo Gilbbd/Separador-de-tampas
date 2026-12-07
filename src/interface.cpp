@@ -528,10 +528,44 @@ static int32_t ler_velocidade()            { return ajustes.velocidade_esteira_m
 static void escrever_velocidade(int32_t v) { ajustes.velocidade_esteira_mm_s = v; }
 static int32_t ler_vibracao()              { return ajustes.potencia_vibracao_percentual; }
 static void escrever_vibracao(int32_t v)   { ajustes.potencia_vibracao_percentual = v; }
-static int32_t ler_ir1_ate_leitor()            { return ajustes.distancia_ir1_ate_leitor_mm; }
-static void escrever_ir1_ate_leitor(int32_t v) { ajustes.distancia_ir1_ate_leitor_mm = v; }
 static int32_t ler_leitor_ate_fim()            { return ajustes.distancia_leitor_ate_fim_mm; }
 static void escrever_leitor_ate_fim(int32_t v) { ajustes.distancia_leitor_ate_fim_mm = v; }
+
+// Sensores IR: qual dos 4 conectores é o de ENTRADA e qual é o de SAÍDA.
+// No menu, a entrada aparece como "IR1".."IR4" (posição 0 a 3 da lista) e
+// a saída como "nao usa","IR1".."IR4" (posição 0 a 4: 0 = não usa).
+static int32_t ler_ir_entrada() { return ajustes.sensor_ir_entrada - 1; }        // IR1 -> posição 0
+static void escrever_ir_entrada(int32_t posicao) { ajustes.sensor_ir_entrada = posicao + 1; }
+static int32_t ler_ir_saida() { return ajustes.sensor_ir_saida; }                // 0 = não usa
+static void escrever_ir_saida(int32_t posicao) { ajustes.sensor_ir_saida = posicao; }
+static int32_t ler_distancia_ir_entrada()            { return ajustes.distancia_ir_entrada_ate_leitor_mm; }
+static void escrever_distancia_ir_entrada(int32_t v) { ajustes.distancia_ir_entrada_ate_leitor_mm = v; }
+
+// Tela ao vivo: mostra o que cada IR escolhido está vendo e a contagem do fim
+static int tela_sensores_ir(int, LinhasDaTela linhas, int)
+{
+    snprintf(linhas[0], MENU_TAMANHO_TEXTO, "Entrada IR%ld: %s", (long)ajustes.sensor_ir_entrada,
+             sensor_ir_ve_tampa((uint8_t)ajustes.sensor_ir_entrada) ? "TAMPA" : "vazio");
+    if (ajustes.sensor_ir_saida == 0)
+    {
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Saida: nao usa");
+        return 2;
+    }
+    if (ajustes.sensor_ir_saida == ajustes.sensor_ir_entrada)
+    {
+        snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Saida = entrada: ERRO");
+        return 2;
+    }
+    snprintf(linhas[1], MENU_TAMANHO_TEXTO, "Saida   IR%ld: %s", (long)ajustes.sensor_ir_saida,
+             sensor_ir_ve_tampa((uint8_t)ajustes.sensor_ir_saida) ? "TAMPA" : "vazio");
+    // Só as Indefinidas deveriam chegar ao fim: o que passar disso é desvio que falhou
+    const long chegaram = (long)(contagem_chegaram_ao_fim() % 100000);  // % 100000: no máximo 5 dígitos na tela
+    const long deveriam = (long)(contagem_do_destino(DESTINO_INDEFINIDA) % 100000);
+    snprintf(linhas[2], MENU_TAMANHO_TEXTO, "Chegaram no fim: %ld", chegaram);
+    snprintf(linhas[3], MENU_TAMANHO_TEXTO, "Indefinidas: %ld", deveriam);
+    snprintf(linhas[4], MENU_TAMANHO_TEXTO, "Desvio falhou: %ld", chegaram > deveriam ? chegaram - deveriam : 0L);
+    return 5;
+}
 
 // Desviadores: primeiro o usuário escolhe o DESTINO (Metal, Branca, Azul...) no
 // item "Destino"; os itens de baixo mostram e mudam os ajustes desse destino.
@@ -554,30 +588,33 @@ static void escrever_canal_servo(int32_t v) { ajustes.canal_servo_do_destino[des
 static int32_t ler_distancia_desviador() { return ajustes.distancia_leitor_ate_desviador_mm[destino_em_edicao]; }
 static void escrever_distancia_desviador(int32_t v) { ajustes.distancia_leitor_ate_desviador_mm[destino_em_edicao] = v; }
 
-static int32_t ler_pulso_repouso() { return ajustes.pulso_servo_repouso_us[destino_em_edicao]; }
-static void escrever_pulso_repouso(int32_t v)
+// FECHADO = desviador fora da esteira (a tampa passa reto)
+// ABERTO  = desviador atravessado na esteira (a tampa cai na caixa)
+// Enquanto você gira o encoder, o servo vai junto: ajuste olhando o desviador.
+static int32_t ler_pulso_fechado() { return ajustes.pulso_servo_fechado_us[destino_em_edicao]; }
+static void escrever_pulso_fechado(int32_t v)
 {
-    ajustes.pulso_servo_repouso_us[destino_em_edicao] = v;
+    ajustes.pulso_servo_fechado_us[destino_em_edicao] = v;
     mover_servo_em_edicao(v);  // o servo acompanha enquanto gira o encoder
 }
 
-static int32_t ler_pulso_desvio() { return ajustes.pulso_servo_desvio_us[destino_em_edicao]; }
-static void escrever_pulso_desvio(int32_t v)
+static int32_t ler_pulso_aberto() { return ajustes.pulso_servo_aberto_us[destino_em_edicao]; }
+static void escrever_pulso_aberto(int32_t v)
 {
-    ajustes.pulso_servo_desvio_us[destino_em_edicao] = v;
+    ajustes.pulso_servo_aberto_us[destino_em_edicao] = v;
     mover_servo_em_edicao(v);
 }
 
-// Atravessa o desviador na esteira e volta, para conferir as duas posições
+// Abre o desviador e fecha de novo, para conferir as duas posições
 static void acao_testar_desviador()
 {
     if (!livre_para_testar() || !servos_estao_prontos())
     {
         return;
     }
-    mover_servo_em_edicao(ajustes.pulso_servo_desvio_us[destino_em_edicao]);   // atravessa a esteira
+    mover_servo_em_edicao(ajustes.pulso_servo_aberto_us[destino_em_edicao]);   // abre (atravessa a esteira)
     delay(600);
-    mover_servo_em_edicao(ajustes.pulso_servo_repouso_us[destino_em_edicao]);  // volta
+    mover_servo_em_edicao(ajustes.pulso_servo_fechado_us[destino_em_edicao]);  // fecha (volta para fora)
     menu.mostrar_aviso("Desviador testado");
 }
 
@@ -1060,9 +1097,20 @@ static const Item MENU_DESVIADORES[] = {
                  QUANTIDADE_DESVIADORES),
     item_valor("Servo canal", ler_canal_servo, escrever_canal_servo, 0, QUANTIDADE_CANAIS_SERVO - 1, 1),
     item_valor("Distancia mm", ler_distancia_desviador, escrever_distancia_desviador, 0, 3000, 5),
-    item_valor("Repouso us", ler_pulso_repouso, escrever_pulso_repouso, SERVO_PULSO_MINIMO_US, SERVO_PULSO_MAXIMO_US, 10),
-    item_valor("Desvio us", ler_pulso_desvio, escrever_pulso_desvio, SERVO_PULSO_MINIMO_US, SERVO_PULSO_MAXIMO_US, 10),
+    item_valor("Fechado us", ler_pulso_fechado, escrever_pulso_fechado, SERVO_PULSO_MINIMO_US, SERVO_PULSO_MAXIMO_US, 10),
+    item_valor("Aberto us", ler_pulso_aberto, escrever_pulso_aberto, SERVO_PULSO_MINIMO_US, SERVO_PULSO_MAXIMO_US, 10),
     item_acao("Testar desvio", acao_testar_desviador),
+    item_acao("Salvar ajustes", acao_salvar_ajustes),
+};
+
+// Ajustes > Sensores IR: escolha qual conector é a entrada e qual é a saída
+static const char* const NOMES_IR_ENTRADA[] = {"IR1", "IR2", "IR3", "IR4"};
+static const char* const NOMES_IR_SAIDA[] = {"nao usa", "IR1", "IR2", "IR3", "IR4"};
+static const Item MENU_SENSORES_IR[] = {
+    item_escolha("IR entrada", ler_ir_entrada, escrever_ir_entrada, NOMES_IR_ENTRADA, QUANTIDADE_SENSORES_IR),
+    item_valor("IR>leitor mm", ler_distancia_ir_entrada, escrever_distancia_ir_entrada, 0, 300, 1),
+    item_escolha("IR saida", ler_ir_saida, escrever_ir_saida, NOMES_IR_SAIDA, QUANTIDADE_SENSORES_IR + 1),
+    item_vivo("Ver sensores", tela_sensores_ir),
     item_acao("Salvar ajustes", acao_salvar_ajustes),
 };
 
@@ -1080,7 +1128,7 @@ static const Item MENU_AJUSTES[] = {
     item_valor("Limiar T x10", ler_limiar_T, escrever_limiar_T, 10, 300, 5),
     item_valor("Velocidade mm/s", ler_velocidade, escrever_velocidade, 5, 200, 5),
     item_valor("Vibracao %", ler_vibracao, escrever_vibracao, 0, 100, 5),
-    item_valor("IR1>leitor mm", ler_ir1_ate_leitor, escrever_ir1_ate_leitor, 0, 300, 1),
+    item_submenu("Sensores IR", MENU_SENSORES_IR),
     item_valor("Fim esteira mm", ler_leitor_ate_fim, escrever_leitor_ate_fim, 50, 3000, 10),
     item_submenu("Rolo da esteira", MENU_ROLO_DA_ESTEIRA),
     item_submenu("Servos e desvios", MENU_DESVIADORES),

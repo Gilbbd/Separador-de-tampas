@@ -89,12 +89,14 @@ struct AjustesDaMaquina
     int32_t limiar_cor_T_vezes_10;          // T × 10 (60 = 6,0): quão parecida a tampa tem que ser
     int32_t velocidade_esteira_mm_s;        // velocidade da esteira separando
     int32_t potencia_vibracao_percentual;   // força do alimentador
-    int32_t distancia_ir1_ate_leitor_mm;    // do sensor IR1 até o centro do leitor de cor
+    int32_t sensor_ir_entrada;              // qual IR (1 a 4) avisa que a tampa chegou
+    int32_t sensor_ir_saida;                // qual IR (1 a 4) fica no fim da esteira; 0 = não usa
+    int32_t distancia_ir_entrada_ate_leitor_mm;  // do IR de entrada até o centro do leitor de cor
     int32_t distancia_leitor_ate_fim_mm;    // do leitor até o fim da esteira
     int32_t raio_rolo_decimos_mm;           // raio do rolo da esteira (175 = 17,5 mm)
     int32_t distancia_leitor_ate_desviador_mm[QUANTIDADE_DESVIADORES];
-    int32_t pulso_servo_repouso_us[QUANTIDADE_DESVIADORES];  // desviador fora da esteira
-    int32_t pulso_servo_desvio_us[QUANTIDADE_DESVIADORES];   // desviador atravessado
+    int32_t pulso_servo_fechado_us[QUANTIDADE_DESVIADORES];  // FECHADO: fora da esteira (tampa passa reto)
+    int32_t pulso_servo_aberto_us[QUANTIDADE_DESVIADORES];   // ABERTO: atravessa a esteira (tampa cai na caixa)
     int32_t canal_servo_do_destino[QUANTIDADE_DESVIADORES];  // em qual canal do PCA9685 está o servo
 };
 extern AjustesDaMaquina ajustes;  // "extern" = a variável existe em maquina.cpp e todos podem usar
@@ -140,7 +142,7 @@ struct ResultadoDaTampa
     cormath::Decisao decisao;
     float distancia_ate_cada_cor[QUANTIDADE_CORES];  // -1 = cor não calibrada
     MedidaDaTampa medida;
-    uint32_t tempo_do_ciclo_ms;  // do IR1 ver a tampa até a decisão
+    uint32_t tempo_do_ciclo_ms;  // do IR de entrada ver a tampa até a decisão
 };
 bool classificar_tampa_sob_sensor(ResultadoDaTampa& resultado);  // mede e decide (não mexe na esteira)
 const char* texto_do_motivo(int motivo);
@@ -159,6 +161,7 @@ uint32_t contagem_do_destino(int destino);
 uint32_t contagem_total();
 uint32_t tempo_medio_do_ciclo_ms();
 uint32_t tempo_total_separando_ms();  // soma do tempo com a separação rodando (para a vazão)
+uint32_t contagem_chegaram_ao_fim();  // tampas que o IR de saída viu (0 se ele não é usado)
 void contagem_zerar();
 void relatorio_imprimir_no_serial();
 

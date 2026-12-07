@@ -19,14 +19,16 @@ static Preferences memoria_permanente;
 static const char* NOME_PASTA_NA_MEMORIA = "tcc";  // "pasta" onde os dados da máquina ficam guardados
 // Número da "versão" do formato dos ajustes. Se a struct AjustesDaMaquina mudar,
 // aumente este número: o ESP vai ignorar o que estava salvo no formato antigo.
-static const uint32_t VERSAO_DOS_AJUSTES = 3;  // 3 = ganhou o raio do rolo
+static const uint32_t VERSAO_DOS_AJUSTES = 4;  // 4 = ganhou a escolha dos sensores IR
 
 void ajustes_restaurar_padrao()
 {
     ajustes.limiar_cor_T_vezes_10 = PADRAO_LIMIAR_T_VEZES_10;
     ajustes.velocidade_esteira_mm_s = PADRAO_VELOCIDADE_ESTEIRA_MM_S;
     ajustes.potencia_vibracao_percentual = PADRAO_POTENCIA_VIBRACAO_PERCENTUAL;
-    ajustes.distancia_ir1_ate_leitor_mm = PADRAO_DISTANCIA_IR1_ATE_LEITOR_MM;
+    ajustes.sensor_ir_entrada = PADRAO_SENSOR_IR_ENTRADA;
+    ajustes.sensor_ir_saida = PADRAO_SENSOR_IR_SAIDA;
+    ajustes.distancia_ir_entrada_ate_leitor_mm = PADRAO_DISTANCIA_IR_ENTRADA_ATE_LEITOR_MM;
     ajustes.distancia_leitor_ate_fim_mm = PADRAO_DISTANCIA_LEITOR_ATE_FIM_MM;
     ajustes.raio_rolo_decimos_mm = RAIO_ROLO_PADRAO_DECIMOS_MM;
     for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
@@ -34,8 +36,8 @@ void ajustes_restaurar_padrao()
         // Desviadores igualmente espaçados: o 1º (metal) a 120 mm, os outros a cada 60 mm
         ajustes.distancia_leitor_ate_desviador_mm[destino] =
             PADRAO_DISTANCIA_ATE_1O_DESVIADOR_MM + destino * PADRAO_DISTANCIA_ENTRE_DESVIADORES_MM;
-        ajustes.pulso_servo_repouso_us[destino] = SERVO_PULSO_REPOUSO_PADRAO_US;
-        ajustes.pulso_servo_desvio_us[destino] = SERVO_PULSO_DESVIO_PADRAO_US;
+        ajustes.pulso_servo_fechado_us[destino] = SERVO_PULSO_FECHADO_PADRAO_US;
+        ajustes.pulso_servo_aberto_us[destino] = SERVO_PULSO_ABERTO_PADRAO_US;
         ajustes.canal_servo_do_destino[destino] = destino;  // padrão: destino 0 no canal 0, destino 1 no 1...
     }
 }
@@ -351,7 +353,7 @@ const char* texto_do_motivo(int motivo)
 // =====================================================================
 //  5) CICLO DA SEPARAÇÃO (máquina de estados)
 //
-//   ESPERANDO_TAMPA --(IR1 viu a tampa)--> LEVANDO_AO_LEITOR
+//   ESPERANDO_TAMPA --(IR de entrada viu a tampa)--> LEVANDO_AO_LEITOR
 //   LEVANDO_AO_LEITOR --(esteira parou)--> ASSENTANDO
 //   ASSENTANDO --(passou o tempo: mede e decide)--> ESPERANDO_TAMPA
 //
@@ -377,11 +379,14 @@ struct TampaNaEsteira
 static int estado_separacao = SEPARACAO_PARADA;
 static TampaNaEsteira fila_de_tampas[MAXIMO_TAMPAS_NA_ESTEIRA];
 static int quantidade_na_fila = 0;
-static bool desviador_esta_atravessado[QUANTIDADE_DESVIADORES];
+static bool desviador_esta_aberto[QUANTIDADE_DESVIADORES];
 static bool alimentador_esta_ligado = false;
 static int32_t posicao_motor_ultima_leitura = 0;
-static bool ir1_via_tampa_antes = false;              // para perceber a "chegada" (borda)
-static uint32_t momento_ir1_viu_tampa_ms = 0;
+static bool ir_entrada_via_tampa_antes = false;              // para perceber a "chegada" (borda)
+static uint32_t momento_ir_entrada_viu_tampa_ms = 0;
+static bool ir_saida_via_tampa_antes = false;
+static int32_t posicao_motor_ultima_contagem_saida = 0;  // para não contar a mesma tampa duas vezes
+static uint32_t contagem_fim_da_esteira = 0;              // tampas que o IR de saída viu
 static uint32_t momento_esteira_parou_ms = 0;
 static uint32_t velocidade_dos_testes = ESTEIRA_VELOCIDADE_TESTES_MICROPASSOS_S;  // restaurada ao parar
 
@@ -406,11 +411,13 @@ static void alimentador_ligar(bool ligar)
     vibracao_definir_potencia(2, potencia);
 }
 
-static void desviador_posicionar(int destino, bool atravessar)
+// abrir = true: ABERTO (atravessa a esteira, a tampa cai na caixa)
+// abrir = false: FECHADO (fora da esteira, a tampa passa reto)
+static void desviador_posicionar(int destino, bool abrir)
 {
-    desviador_esta_atravessado[destino] = atravessar;
+    desviador_esta_aberto[destino] = abrir;
     const uint8_t canal = (uint8_t)ajustes.canal_servo_do_destino[destino];
-    const int32_t pulso = atravessar ? ajustes.pulso_servo_desvio_us[destino] : ajustes.pulso_servo_repouso_us[destino];
+    const int32_t pulso = abrir ? ajustes.pulso_servo_aberto_us[destino] : ajustes.pulso_servo_fechado_us[destino];
     servo_mover_para_pulso(canal, (uint16_t)pulso);
 }
 
@@ -452,7 +459,7 @@ static void ler_tampa_no_leitor()
 {
     ResultadoDaTampa resultado;
     classificar_tampa_sob_sensor(resultado);
-    resultado.tempo_do_ciclo_ms = millis() - momento_ir1_viu_tampa_ms;
+    resultado.tempo_do_ciclo_ms = millis() - momento_ir_entrada_viu_tampa_ms;
 
     contagem_por_destino[resultado.destino]++;
     soma_dos_tempos_de_ciclo_ms += resultado.tempo_do_ciclo_ms;
@@ -478,7 +485,7 @@ static void ler_tampa_no_leitor()
 static void atualizar_desviadores()
 {
     const int32_t posicao_agora = esteira_posicao_atual();
-    bool deve_atravessar[QUANTIDADE_DESVIADORES] = {false};
+    bool deve_abrir[QUANTIDADE_DESVIADORES] = {false};
     int tampas_que_continuam = 0;  // usado para "compactar" a fila
     for (int i = 0; i < quantidade_na_fila; i++)
     {
@@ -493,7 +500,7 @@ static void atualizar_desviadores()
             const bool saiu_da_janela = andou_mm > distancia_desviador + DESVIADOR_FECHA_DEPOIS_MM;
             if (entrou_na_janela && !saiu_da_janela)
             {
-                deve_atravessar[tampa.destino] = true;
+                deve_abrir[tampa.destino] = true;
             }
             tampa_ainda_na_esteira = !saiu_da_janela;  // saiu da janela = já caiu na caixa
         }
@@ -512,9 +519,9 @@ static void atualizar_desviadores()
     // Só manda comando ao servo quando a posição precisa mudar (economiza o I2C)
     for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
     {
-        if (deve_atravessar[destino] != desviador_esta_atravessado[destino])
+        if (deve_abrir[destino] != desviador_esta_aberto[destino])
         {
-            desviador_posicionar(destino, deve_atravessar[destino]);
+            desviador_posicionar(destino, deve_abrir[destino]);
         }
     }
 }
@@ -539,11 +546,13 @@ void separacao_iniciar()
     {
         for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
         {
-            desviador_posicionar(destino, false);  // todos os desviadores fora da esteira
+            desviador_posicionar(destino, false);  // todos os desviadores FECHADOS
         }
     }
     led_iluminacao_ligar(true);
-    ir1_via_tampa_antes = false;  // se já houver tampa na frente do IR1, ela conta
+    ir_entrada_via_tampa_antes = false;  // se já houver tampa na frente do IR de entrada, ela conta
+    ir_saida_via_tampa_antes = sensor_ir_ve_tampa((uint8_t)ajustes.sensor_ir_saida);  // tampa parada lá não conta
+    posicao_motor_ultima_contagem_saida = esteira_posicao_atual() - milimetros_para_micropassos(IR_SAIDA_IGNORA_REPETICAO_MM);
     // Truque: finge que a última leitura foi "longe", para o alimentador já começar ligado
     posicao_motor_ultima_leitura = esteira_posicao_atual() - milimetros_para_micropassos(ESPACO_MINIMO_ENTRE_TAMPAS_MM);
     imprimir_cabecalho_csv();
@@ -565,7 +574,7 @@ void separacao_parar()
     led_iluminacao_ligar(false);
     for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
     {
-        if (desviador_esta_atravessado[destino])
+        if (desviador_esta_aberto[destino])
         {
             desviador_posicionar(destino, false);
         }
@@ -616,6 +625,31 @@ bool existe_ultima_tampa()
     return tem_ultima_tampa;
 }
 
+// IR de saída (opcional): conta as tampas que chegaram ao fim da esteira.
+// Só as "Indefinidas" deveriam chegar lá. Se chegar mais, algum desviador falhou.
+static void verificar_ir_saida()
+{
+    const bool usa_ir_saida = ajustes.sensor_ir_saida != 0 && ajustes.sensor_ir_saida != ajustes.sensor_ir_entrada;
+    if (!usa_ir_saida)
+    {
+        return;  // nenhum IR de saída escolhido (ou é o mesmo da entrada): não faz nada
+    }
+    const bool ve_tampa_agora = sensor_ir_ve_tampa((uint8_t)ajustes.sensor_ir_saida);
+    // A esteira precisa ter andado um pouco desde a última contagem: assim, se o
+    // sinal do IR "tremer" na borda da tampa, a mesma tampa não conta duas vezes.
+    const float andou_desde_ultima_contagem_mm =
+        micropassos_para_milimetros(esteira_posicao_atual() - posicao_motor_ultima_contagem_saida);
+    if (ve_tampa_agora && !ir_saida_via_tampa_antes && andou_desde_ultima_contagem_mm >= IR_SAIDA_IGNORA_REPETICAO_MM)
+    {
+        contagem_fim_da_esteira++;
+        posicao_motor_ultima_contagem_saida = esteira_posicao_atual();
+        // Linha para a planilha: FIM;tempo;quantas chegaram;quantas deveriam chegar (Indefinidas)
+        Serial.printf("FIM;%lu;%lu;%lu\n", (unsigned long)millis(), (unsigned long)contagem_fim_da_esteira,
+                      (unsigned long)contagem_por_destino[DESTINO_INDEFINIDA]);
+    }
+    ir_saida_via_tampa_antes = ve_tampa_agora;
+}
+
 // Um "passo" da máquina de estados. É chamado em todo loop e nunca trava.
 static void separacao_executar_passo()
 {
@@ -629,19 +663,19 @@ static void separacao_executar_passo()
                 micropassos_para_milimetros(esteira_posicao_atual() - posicao_motor_ultima_leitura);
             alimentador_ligar(andou_desde_ultima_mm >= ESPACO_MINIMO_ENTRE_TAMPAS_MM);
 
-            // Chegada de tampa = o IR1 passou de "vazio" para "tampa" (só na mudança)
-            const bool ir1_ve_tampa_agora = sensor_ir_ve_tampa(1);
-            if (ir1_ve_tampa_agora && !ir1_via_tampa_antes)
+            // Chegada de tampa = o IR de entrada passou de "vazio" para "tampa" (só na mudança)
+            const bool ir_entrada_ve_tampa_agora = sensor_ir_ve_tampa((uint8_t)ajustes.sensor_ir_entrada);
+            if (ir_entrada_ve_tampa_agora && !ir_entrada_via_tampa_antes)
             {
-                momento_ir1_viu_tampa_ms = millis();
+                momento_ir_entrada_viu_tampa_ms = millis();
                 alimentador_ligar(false);  // segura as próximas tampas
-                // Anda exatamente a distância do IR1 até o leitor e para lá
+                // Anda exatamente a distância do IR de entrada até o leitor e para lá
                 const int32_t destino_motor =
-                    esteira_posicao_atual() + milimetros_para_micropassos((float)ajustes.distancia_ir1_ate_leitor_mm);
+                    esteira_posicao_atual() + milimetros_para_micropassos((float)ajustes.distancia_ir_entrada_ate_leitor_mm);
                 esteira_ir_para_posicao(destino_motor);
                 estado_separacao = SEPARACAO_LEVANDO_AO_LEITOR;
             }
-            ir1_via_tampa_antes = ir1_ve_tampa_agora;
+            ir_entrada_via_tampa_antes = ir_entrada_ve_tampa_agora;
             break;
         }
         case SEPARACAO_LEVANDO_AO_LEITOR:
@@ -655,7 +689,7 @@ static void separacao_executar_passo()
             if (millis() - momento_esteira_parou_ms >= TEMPO_TAMPA_ASSENTAR_MS)
             {
                 ler_tampa_no_leitor();
-                ir1_via_tampa_antes = sensor_ir_ve_tampa(1);  // a mesma tampa na frente do IR1 não conta de novo
+                ir_entrada_via_tampa_antes = sensor_ir_ve_tampa((uint8_t)ajustes.sensor_ir_entrada);  // a mesma tampa não conta de novo
                 esteira_girar_sem_parar();
                 estado_separacao = SEPARACAO_ESPERANDO_TAMPA;
             }
@@ -664,6 +698,7 @@ static void separacao_executar_passo()
             break;
     }
     atualizar_desviadores();  // em qualquer estado, cuida dos desviadores
+    verificar_ir_saida();     // em qualquer estado, conta quem chegou ao fim
 }
 
 // =====================================================================
@@ -695,6 +730,11 @@ uint32_t tempo_total_separando_ms()
     return tempo_acumulado_separando_ms + tempo_desta_vez;
 }
 
+uint32_t contagem_chegaram_ao_fim()
+{
+    return contagem_fim_da_esteira;
+}
+
 uint32_t tempo_medio_do_ciclo_ms()
 {
     const uint32_t total = contagem_total();
@@ -711,6 +751,7 @@ void contagem_zerar()
     tempo_acumulado_separando_ms = 0;
     momento_inicio_separacao_ms = millis();
     tem_ultima_tampa = false;
+    contagem_fim_da_esteira = 0;
     relatorio_nuvem_contagem_foi_zerada();  // o relatório também recomeça do zero
 }
 
@@ -728,6 +769,12 @@ void relatorio_imprimir_no_serial()
     }
     Serial.printf("  Total      %5lu   | ciclo medio %lu ms | tempo separando %lu s\n", (unsigned long)total,
                   (unsigned long)tempo_medio_do_ciclo_ms(), (unsigned long)(tempo_total_separando_ms() / 1000));
+    if (ajustes.sensor_ir_saida != 0)
+    {
+        // Só as Indefinidas deveriam chegar ao fim; o que passar disso são desvios que falharam
+        Serial.printf("  Chegaram ao fim (IR saida): %lu | deveriam chegar (Indefinidas): %lu\n",
+                      (unsigned long)contagem_fim_da_esteira, (unsigned long)contagem_por_destino[DESTINO_INDEFINIDA]);
+    }
     Serial.println("=================================");
 }
 
@@ -763,7 +810,7 @@ void maquina_iniciar()
     contagem_zerar();
     for (int destino = 0; destino < QUANTIDADE_DESVIADORES; destino++)
     {
-        desviador_esta_atravessado[destino] = false;
+        desviador_esta_aberto[destino] = false;
     }
 }
 
