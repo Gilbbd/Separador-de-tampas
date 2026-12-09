@@ -1,0 +1,298 @@
+===============================================================================
+  EXPLICAÇÃO DO CÓDIGO - MÁQUINA SEPARADORA DE TAMPAS
+  TCC Técnico em Eletrônica - ETE Monteiro Lobato (CIMOL), 2026
+  Gabriel Ricardo Haag Gil e Laura Rafaely Barboza dos Santos
+===============================================================================
+
+Este arquivo explica como o firmware da máquina funciona, arquivo por arquivo,
+e mostra o caminho que uma tampa faz dentro do programa. Ele serve para quem
+for estudar, apresentar ou mexer no código. Os nomes entre parênteses são os
+nomes das funções e constantes, do jeito que aparecem no código.
+
+
+-------------------------------------------------------------------------------
+1. O QUE O PROGRAMA FAZ
+-------------------------------------------------------------------------------
+
+O ESP32 controla a máquina inteira:
+
+  - liga o alimentador vibratório, que solta uma tampa de cada vez na esteira;
+  - percebe a tampa chegando pelo sensor infravermelho de entrada;
+  - leva a tampa até o leitor e para a esteira com ela embaixo do sensor;
+  - lê a cor com o sensor espectral AS7341 e o metal com o sensor indutivo;
+  - decide o destino: Metal, uma das 6 cores calibradas ou Indefinida;
+  - acompanha a tampa pela esteira contando os passos do motor e abre o
+    desviador certo quando ela passa por ele;
+  - conta as tampas e, quando a separação para, manda o relatório para a
+    nuvem (Firebase), que dispara o e-mail.
+
+Tudo é configurado pelo display OLED com o encoder (o "botão de girar") ou
+pela página Wi-Fi no celular, sem precisar mudar o código.
+
+
+-------------------------------------------------------------------------------
+2. ORGANIZAÇÃO DOS ARQUIVOS
+-------------------------------------------------------------------------------
+
+  platformio.ini            versão da plataforma e bibliotecas usadas
+  include/config.h          TODOS os pinos e números ajustáveis num só lugar
+  include/projeto.h         "índice": lista de todas as funções de cada arquivo
+  include/segredos.h        chave do Firebase e endereço do script (não vai
+                            para o GitHub; o modelo é o segredos_exemplo.h)
+  src/main.cpp              setup() e loop(): liga tudo e chama cada parte
+  src/hardware.cpp          conversa com as peças: motores, servos, sensores
+  src/maquina.cpp           o "cérebro": ajustes, calibração, decisão da cor,
+                            ciclo da esteira, contagem e emergência
+  src/interface.cpp         encoder, display OLED e árvore do menu
+  src/rede.cpp              Wi-Fi do ESP32, página de configuração e e-mails
+  src/relatorio_nuvem.cpp   envio do relatório (Firebase + gatilho do e-mail)
+  lib/cor_math/             matemática da cor (C++ puro, sem nada do Arduino)
+  lib/ui_logica/            lógica do menu, do encoder e do botão (C++ puro)
+  docs/apps_script.gs       script do Google que manda os e-mails
+
+Regra usada na divisão: o hardware.cpp só liga, desliga, lê e escreve. Quem
+decide o que fazer é o maquina.cpp. Assim, se uma peça mudar (por exemplo, o
+driver do motor), só o hardware.cpp e o config.h precisam ser mexidos.
+
+Para começar a ler o código: main.cpp, depois projeto.h, depois config.h.
+
+
+-------------------------------------------------------------------------------
+3. O CAMINHO DE UMA TAMPA DENTRO DO PROGRAMA
+-------------------------------------------------------------------------------
+
+O ciclo da separação é uma máquina de estados (maquina.cpp, função
+separacao_executar_passo). Ela tem 4 estados:
+
+  PARADA             nada acontece.
+
+  ESPERANDO_TAMPA    a esteira gira. O alimentador só liga quando a última
+                     tampa lida já andou 70 mm (ESPACO_MINIMO_ENTRE_TAMPAS_MM),
+                     para nunca haver duas tampas juntas no mesmo desviador.
+                     Quando o IR de entrada passa de "vazio" para "tampa",
+                     o alimentador desliga e a esteira recebe a ordem de andar
+                     a distância do IR até o leitor e parar.
+
+  LEVANDO_AO_LEITOR  espera a esteira terminar esse movimento.
+
+  ASSENTANDO         espera 150 ms para a tampa parar de balançar, mede,
+                     decide o destino (ler_tampa_no_leitor), conta, escreve a
+                     linha CSV no Serial, põe a tampa na fila e volta para
+                     ESPERANDO_TAMPA.
+
+Medição de uma tampa (medir_tampa_sob_sensor):
+  1. liga o LED e espera 30 ms a luz firmar;
+  2. lê o AS7341 3 vezes e fica, em cada canal, com o valor do meio (mediana):
+     uma leitura estragada por reflexo não atrapalha;
+  3. divide pelo ganho e pelo tempo de integração (normalização): assim o
+     resultado não depende do ganho escolhido;
+  4. calcula a "impressão digital" da cor: as 8 proporções (cada canal
+     dividido pela soma dos 8) e o logaritmo do brilho total. As proporções
+     não mudam se a tampa estiver um pouco mais longe ou o LED mais fraco.
+
+Decisão (lib/cor_math, função decidir_cor):
+  - para cada cor calibrada, calcula a distância de Mahalanobis diagonal:
+    quantos "desvios" a tampa está longe do valor típico daquela cor;
+  - fica com a cor mais perto (D1) e a segunda mais perto (D2);
+  - aceita a cor só se D1 <= T (limiar, padrão 6,0) e D2 >= 1,5 x D1;
+  - se não, a tampa vai para Indefinida (longe de todas, ou ambígua);
+  - se o sensor indutivo confirmar metal (5 leituras seguidas iguais),
+    o destino é Metal, seja qual for a cor.
+
+Rastreamento (atualizar_desviadores):
+  - na leitura, o programa guarda a posição do motor (em micropassos);
+  - depois, o quanto a tampa andou = (posição agora - posição na leitura)
+    x milímetros por micropasso;
+  - o desviador do destino abre 15 mm antes da tampa chegar nele e fecha
+    45 mm depois. Não há sensor em cada desviador: a posição vem só da
+    contagem de passos, por isso a esteira não pode escorregar.
+
+IR de saída (opcional, verificar_ir_saida): conta as tampas que chegaram ao
+fim da esteira. Só as Indefinidas deveriam chegar lá; se chegarem mais, algum
+desviador falhou. Cada contagem gera uma linha "FIM;" no Serial.
+
+
+-------------------------------------------------------------------------------
+4. CADA ARQUIVO EM DETALHE
+-------------------------------------------------------------------------------
+
+4.1 main.cpp
+  setup(): primeiro coloca as saídas em estado seguro (motor solto, PWM e LED
+  desligados), depois inicia o Serial, o I2C (100 kHz) e cada parte, nesta
+  ordem: hardware, máquina (lê os ajustes salvos), rede, relatório na nuvem
+  e interface.
+  loop(): chama maquina_loop(), interface_loop() e rede_loop() sem parar.
+  Nenhuma delas fica esperando: cada uma faz um pedaço e devolve o controle
+  (laço cooperativo, com millis()). Por isso a emergência é conferida em
+  todas as voltas e o menu responde enquanto a esteira anda.
+
+4.2 hardware.cpp
+  - PWM dos motores de vibração e do motor CC reserva: 1 kHz, 10 bits
+    (0 a 1023), pela LEDC do ESP32. A potência é dada em %.
+  - Entradas: o sensor indutivo só confirma metal com 5 leituras iguais
+    seguidas (2 ms entre elas). A emergência dispara na hora, mas só é
+    liberada depois de 100 ms com o botão solto.
+  - Servos: placa PCA9685 no I2C (endereço 0x40), 50 Hz. O pulso fica
+    sempre entre 500 e 2500 us. Se a placa não responder ao ligar, o
+    programa tenta de novo na hora de usar (servos_estao_prontos).
+  - Esteira: biblioteca FastAccelStepper, que usa um periférico do ESP32
+    para gerar os pulsos sozinho, com rampa de aceleração. O driver é o
+    TB6600 (pinos 26 = pulso, 27 = direção, 25 = habilita). O motor é
+    solto 1 s depois de parar, para não esquentar.
+  - Sensor de cor AS7341 (endereço 0x39): lê os canais F1 a F8 em duas
+    metades (o chip tem 6 conversores para 10 canais), cerca de 100 ms por
+    leitura completa. Ganho padrão 64x, ajustável no menu.
+
+4.3 maquina.cpp
+  - Ajustes (struct AjustesDaMaquina): velocidade, limiar T, distâncias,
+    raio do rolo, sensores IR, pulsos e canais dos servos. Ficam na memória
+    NVS do ESP32 (biblioteca Preferences) e não se perdem ao desligar. Um
+    número de versão (VERSAO_DOS_AJUSTES) faz o ESP ignorar ajustes salvos
+    num formato antigo e voltar ao padrão.
+  - Conversão mm <-> micropassos: 1 volta do rolo = 1600 micropassos e anda
+    2 x pi x raio milímetros. Com raio 17,5 mm: 0,0687 mm por micropasso.
+    O raio é ajustado no menu, então trocar o rolo não exige mudar código.
+  - Calibração: 8 tampas por cor. Para cada uma das 9 componentes da
+    impressão digital guarda a mediana (valor típico) e 1,4826 x MAD
+    (largura da cor). Mediana e MAD ignoram uma amostra ruim, ao contrário
+    da média e do desvio-padrão.
+  - Separação, rastreamento, contagem e emergência (seção 3 acima).
+  - Linhas CSV no Serial: cada tampa gera uma linha que pode ser colada numa
+    planilha para montar a matriz de confusão dos ensaios.
+
+4.4 lib/cor_math
+  Só contas, sem nada do Arduino, por isso pode ser testada no computador:
+  mediana, normalização, impressão digital, calibração robusta, distância
+  até cada cor e a decisão com rejeição.
+
+4.5 interface.cpp e lib/ui_logica
+  - O giro do encoder é lido por interrupção, com uma tabela de transições
+    válidas que descarta a trepidação dos contatos.
+  - Clique = entra ou confirma. Segurar 800 ms = volta.
+  - O menu é um carrossel: um item por vez, em letra grande. Tipos de item:
+      submenu  abre outra lista;
+      ação     faz algo ao clicar (ex.: Iniciar);
+      valor    número editável (ex.: Velocidade mm/s);
+      escolha  valor mostrado por nome (ex.: "nao/sim", "Branca", "IR2");
+      vivo     tela que se atualiza sozinha (ex.: Contagem);
+      tela     tela interativa (ex.: Calibrar 8 tampas).
+  - Display de duas cores: a faixa amarela de cima mostra só o título; o item
+    fica na parte azul, e a dica ou o aviso aparece numa barra clara embaixo.
+  - Se o OLED não responder, o menu aparece no Serial Monitor.
+
+4.6 rede.cpp
+  - O ESP32 cria a rede "TCC_Separadora" (senha tampas2026). Ao conectar o
+    celular, a página 192.168.4.1 abre sozinha (portal cativo, com um
+    servidor DNS que responde qualquer endereço com o do ESP).
+  - Na página: digitar ou escolher o e-mail do relatório (lista de até 5),
+    escolher a rede Wi-Fi com internet e ver a contagem.
+
+4.7 relatorio_nuvem.cpp e docs/apps_script.gs
+  - O envio roda numa tarefa separada do FreeRTOS, no núcleo 0. Ela fica
+    dormindo até ser avisada, então a esteira nunca espera pela internet.
+  - Quando a separação para, a tarefa conecta na rede com internet e faz
+    três pedidos HTTPS:
+      1. grava o e-mail escolhido no banco (configuracao/email_destino);
+      2. grava a sessão (quantidade, peso e tempo de cada destino);
+      3. chama o script do Google (gatilho), com uma chave de acesso.
+  - O script lê o e-mail no banco e manda o relatório na hora. Ele responde
+    "ok", "sem destino" ou "chave errada", e o firmware mostra o resultado
+    em Wi-Fi e e-mail > Situacao do envio.
+  - Cada sessão leva só o que foi separado desde o último envio que deu
+    certo, então nenhuma tampa é contada duas vezes.
+  - O mesmo script também manda um relatório semanal (segunda-feira) e um
+    mensal (dia 1), somando as sessões guardadas no banco.
+
+4.8 config.h, projeto.h e segredos.h
+  - config.h: pinos, endereços I2C, tempos, distâncias padrão, nomes dos
+    destinos. Os números marcados com "(menu)" são só o valor inicial: o
+    valor de verdade é o que foi ajustado e salvo pelo menu.
+  - projeto.h: a lista de funções que cada arquivo oferece aos outros.
+  - segredos.h: chave do Firebase e endereço do script. Fica fora do
+    GitHub; quem baixar o projeto copia o segredos_exemplo.h e preenche.
+
+
+-------------------------------------------------------------------------------
+5. MAPA DO MENU
+-------------------------------------------------------------------------------
+
+  Separar ........... Iniciar | Parar | Painel ao vivo
+  Resultados ........ Contagem | Ultima tampa | Relatorio no Serial |
+                      Zerar contagem
+  Calibrar cores .... Cor (escolhe pelo nome) | Calibrar 8 tampas |
+                      Testar leitura | Situacao | Apagar esta cor
+  Ajustes ........... Limiar T x10 | Velocidade mm/s | Vibracao % |
+                      Sensores IR | Fim esteira mm | Rolo da esteira |
+                      Servos e desvios | Salvar ajustes | Restaurar padrao
+     Sensores IR .... IR entrada | IR>leitor mm | IR saida | Ver sensores
+     Rolo ........... Raio do rolo mm | Girar 1 volta | Calibrar c/ regua |
+                      Ver contas
+     Servos e desvios Destino (escolhe pelo nome) | Servo canal |
+                      Distancia mm | Fechado us | Aberto us | Testar desvio
+  Testes ............ Entradas | AS7341 ao vivo | LED | Ganho AS7341 |
+                      Servos | Esteira | Saidas PWM | Varredura I2C |
+                      Parar tudo
+  Wi-Fi e e-mail .... Wi-Fi ligado | Como conectar | E-mail escolhido |
+                      Trocar e-mail | Enviar relatorio | Situacao do envio
+
+Com a separação rodando ou com a emergência acionada, os testes manuais
+ficam bloqueados.
+
+
+-------------------------------------------------------------------------------
+6. COMO GRAVAR E COLOCAR PARA FUNCIONAR
+-------------------------------------------------------------------------------
+
+  1. Abrir a pasta do projeto no VS Code com o PlatformIO.
+  2. Copiar include/segredos_exemplo.h para include/segredos.h e preencher
+     (sem isso a máquina funciona, só não manda o relatório).
+  3. FECHAR o Serial Monitor e gravar (seta "Upload"). Se ficar em
+     "Connecting...", segurar o botão BOOT do ESP32.
+  4. Abrir o Serial Monitor em 115200 para ver as mensagens.
+
+Ajustes na primeira vez, todos pelo menu:
+  1. Ajustes > Rolo da esteira > Calibrar c/ regua (corrige o raio).
+  2. Ajustes > Sensores IR: escolher o IR de entrada (e o de saída, se
+     houver) e ajustar IR>leitor mm = distância do feixe ao centro do leitor
+     + metade do diâmetro da tampa.
+  3. Ajustes > Servos e desvios: para cada destino, canal do servo,
+     distância até o leitor e as posições Fechado e Aberto.
+  4. Ajustes > Salvar ajustes.
+  5. Calibrar cores: 8 tampas de cada cor.
+  6. Separar > Iniciar.
+
+ATENÇÃO na bancada: o botão de emergência é normalmente fechado. Sem ele
+ligado, o GPIO 39 fica em nível alto e a máquina fica sempre em emergência.
+Para testar sem o botão, ligar o GPIO 39 ao GND.
+
+
+-------------------------------------------------------------------------------
+7. ONDE MUDAR CADA COISA
+-------------------------------------------------------------------------------
+
+  Trocar um pino ........................ config.h (PINO_...)
+  Micropasso do driver (chaves DIP) ..... config.h (MOTOR_DIVISAO_MICROPASSO)
+  Nomes e quantidade de cores ........... config.h (NOME_DO_DESTINO,
+                                          QUANTIDADE_CORES)
+  Quando o desviador abre e fecha ....... config.h (DESVIADOR_ABRE_ANTES_MM,
+                                          DESVIADOR_FECHA_DEPOIS_MM)
+  Espaço entre tampas ................... config.h (ESPACO_MINIMO_ENTRE_TAMPAS_MM)
+  Nome e senha da rede do ESP ........... config.h (WIFI_DO_ESP_...)
+  Envio automático ao parar ............. config.h (RELATORIO_ENVIAR_AO_PARAR)
+  Peso médio da tampa (relatório) ....... config.h (PESO_MEDIO_TAMPA_...)
+  Texto e horário dos e-mails ........... docs/apps_script.gs
+  Velocidade, limiar T, distâncias,
+  raio do rolo, IR e servos ............. pelo menu (Ajustes), sem código
+
+
+-------------------------------------------------------------------------------
+8. SITUAÇÃO ATUAL
+-------------------------------------------------------------------------------
+
+Funcionaram nos ensaios de bancada: display e menu, barramento I2C, sensor
+de cor, esteira com o TB6600, página Wi-Fi e envio do relatório por e-mail.
+
+Ainda não funcionaram: o acionamento dos servos (o PCA9685 responde no I2C,
+mas o servo não se move; suspeita da alimentação V+ dos servos) e os
+sensores infravermelhos (não instalados a tempo). Como a separação depende
+dos dois, o processo completo, em sequência, ainda não foi ensaiado.

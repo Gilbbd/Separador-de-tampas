@@ -134,16 +134,26 @@ public:
 };
 static TelaSerial tela_serial;
 
-// OLED de duas cores: as linhas 0 a 15 são amarelas (título e dica) e as
-// linhas 16 a 63 são azuis (o item, em letra grande).
+// OLED de duas cores: as linhas 0 a 15 são amarelas e as linhas 16 a 63 são azuis.
+// A faixa amarela é a mais difícil de ler, então ela mostra SÓ o título.
+// Tudo o que importa fica na parte azul:
+//
+//    y  0 a 15   amarelo: título do menu e "posição/total"
+//    y 16 a 54   azul: o item em letra grande (ou até 5 linhas pequenas)
+//    y 55 a 63   azul: barra clara com a dica ("clique: ok") ou o aviso
+//
 // Letra tamanho 1 = 6x8 pixels; tamanho 2 = 12x16 pixels.
 // O I2C sobe para 400 kHz só durante o desenho e volta para 100 kHz depois.
 static Adafruit_SSD1306 display_oled(LARGURA_OLED_PIXELS, ALTURA_OLED_PIXELS, &Wire, -1, 400000UL,
                                      (uint32_t)FREQUENCIA_I2C_HZ);
 
-static const int OLED_PRIMEIRA_LINHA_AZUL = 16;
-static const int OLED_ALTURA_PARTE_AZUL = 48;     // 64 - 16
+static const int OLED_INICIO_PARTE_AZUL = 16;
+static const int OLED_INICIO_BARRA_DA_DICA = 55;
+static const int OLED_ALTURA_AREA_DO_ITEM = OLED_INICIO_BARRA_DA_DICA - OLED_INICIO_PARTE_AZUL;  // 39 pixels
 static const int OLED_LETRAS_GRANDES_POR_LINHA = 10;  // 120 px / 12 px por letra
+static const int OLED_LETRAS_PEQUENAS_POR_LINHA = 21; // 128 px / 6 px por letra
+static const int OLED_ALTURA_LETRA_GRANDE = 16;
+static const int OLED_ALTURA_LETRA_PEQUENA = 8;
 
 // Escreve um texto centralizado. 'invertido' = letra escura num fundo claro (destaque).
 static void escrever_centralizado(const char* texto, int y, int tamanho_letra, bool invertido)
@@ -169,25 +179,46 @@ static void escrever_centralizado(const char* texto, int y, int tamanho_letra, b
     display_oled.setTextColor(SSD1306_WHITE);
 }
 
-// Faixa amarela: título em cima (e "posição/total" à direita) e a dica embaixo
-static void desenhar_faixa_amarela(const char* titulo, int posicao, int total, const char* rodape)
+// Faixa amarela: só o título (e "posição/total" à direita), no meio da faixa
+static void desenhar_titulo(const char* titulo, int posicao, int total)
 {
     char texto_posicao[24] = "";
     if (total > 0)
     {
         snprintf(texto_posicao, sizeof(texto_posicao), "%d/%d", posicao, total);
     }
-    const int letras_que_cabem_no_titulo = 21 - (int)strlen(texto_posicao) - 1;
+    const int letras_que_cabem_no_titulo = OLED_LETRAS_PEQUENAS_POR_LINHA - (int)strlen(texto_posicao) - 1;
+    const int y_do_titulo = (OLED_INICIO_PARTE_AZUL - OLED_ALTURA_LETRA_PEQUENA) / 2;  // 4: no meio da faixa
     display_oled.setTextSize(1);
     display_oled.setTextColor(SSD1306_WHITE);
-    display_oled.setCursor(0, 0);
+    display_oled.setCursor(0, y_do_titulo);
     display_oled.printf("%.*s", letras_que_cabem_no_titulo, titulo);  // corta o título se for grande
     if (texto_posicao[0] != '\0')
     {
-        display_oled.setCursor(LARGURA_OLED_PIXELS - 6 * (int)strlen(texto_posicao), 0);
+        display_oled.setCursor(LARGURA_OLED_PIXELS - 6 * (int)strlen(texto_posicao), y_do_titulo);
         display_oled.print(texto_posicao);
     }
-    escrever_centralizado(rodape, 8, 1, false);
+}
+
+// Barra clara no rodapé: a dica do que fazer ou o aviso (ex.: "Ajustes salvos")
+static void desenhar_barra_da_dica(const char* dica)
+{
+    char texto[OLED_LETRAS_PEQUENAS_POR_LINHA + 1];
+    snprintf(texto, sizeof(texto), "%s", dica);  // corta se passar de 21 letras
+    display_oled.fillRect(0, OLED_INICIO_BARRA_DA_DICA, LARGURA_OLED_PIXELS,
+                          ALTURA_OLED_PIXELS - OLED_INICIO_BARRA_DA_DICA, SSD1306_WHITE);
+    const int x = (LARGURA_OLED_PIXELS - 6 * (int)strlen(texto)) / 2;
+    display_oled.setTextSize(1);
+    display_oled.setTextColor(SSD1306_BLACK);  // letra escura na barra clara
+    display_oled.setCursor(x, OLED_INICIO_BARRA_DA_DICA + 1);
+    display_oled.print(texto);
+    display_oled.setTextColor(SSD1306_WHITE);
+}
+
+// Y da primeira linha para centralizar 'altura_total' pixels na área do item
+static int y_para_centralizar(int altura_total)
+{
+    return OLED_INICIO_PARTE_AZUL + (OLED_ALTURA_AREA_DO_ITEM - altura_total) / 2;
 }
 
 class TelaOled : public Tela
@@ -199,42 +230,61 @@ public:
     {
         display_oled.clearDisplay();
         display_oled.setTextWrap(false);
-        desenhar_faixa_amarela(titulo, posicao, total, rodape);
+        desenhar_titulo(titulo, posicao, total);
 
-        // Até 3 linhas grandes: o nome (quebrado por palavras) e, se houver, o valor na última
-        char linhas[3][MENU_TAMANHO_TEXTO];
-        int quantidade =
-            quebrar_texto_em_linhas(nome_item, OLED_LETRAS_GRANDES_POR_LINHA, linhas, valor ? 2 : 3);
-        if (valor != nullptr)
+        // Cabem 2 linhas grandes. Com valor: 1 para o nome e 1 para o valor.
+        const int linhas_grandes_para_o_nome = (valor != nullptr) ? 1 : 2;
+        char linhas_do_nome[3][MENU_TAMANHO_TEXTO];
+        const int linhas_usadas =
+            quebrar_texto_em_linhas(nome_item, OLED_LETRAS_GRANDES_POR_LINHA, linhas_do_nome, 3);
+        const bool nome_cabe_em_letra_grande = linhas_usadas <= linhas_grandes_para_o_nome;
+
+        if (nome_cabe_em_letra_grande)
         {
-            snprintf(linhas[quantidade], MENU_TAMANHO_TEXTO, "%s", valor);
-            quantidade++;
+            const int quantidade_linhas = linhas_usadas + (valor != nullptr ? 1 : 0);
+            const int y_inicial = y_para_centralizar(OLED_ALTURA_LETRA_GRANDE * quantidade_linhas);
+            for (int i = 0; i < linhas_usadas; i++)
+            {
+                escrever_centralizado(linhas_do_nome[i], y_inicial + OLED_ALTURA_LETRA_GRANDE * i, 2, false);
+            }
+            if (valor != nullptr)
+            {
+                escrever_centralizado(valor, y_inicial + OLED_ALTURA_LETRA_GRANDE * linhas_usadas, 2, editando);
+            }
         }
-        // Centraliza o bloco de linhas na parte azul
-        const int y_inicial = OLED_PRIMEIRA_LINHA_AZUL + (OLED_ALTURA_PARTE_AZUL - 16 * quantidade) / 2;
-        for (int i = 0; i < quantidade; i++)
+        else
         {
-            const bool e_a_linha_do_valor = (valor != nullptr && i == quantidade - 1);
-            escrever_centralizado(linhas[i], y_inicial + 16 * i, 2, e_a_linha_do_valor && editando);
+            // Nome comprido: vai em letra pequena (1 linha) e o valor continua grande embaixo
+            char nome_curto[OLED_LETRAS_PEQUENAS_POR_LINHA + 1];
+            snprintf(nome_curto, sizeof(nome_curto), "%s", nome_item);
+            const int altura_valor = (valor != nullptr) ? OLED_ALTURA_LETRA_GRANDE + 4 : 0;  // +4 = espaço
+            const int y_inicial = y_para_centralizar(OLED_ALTURA_LETRA_PEQUENA + altura_valor);
+            escrever_centralizado(nome_curto, y_inicial, 1, false);
+            if (valor != nullptr)
+            {
+                escrever_centralizado(valor, y_inicial + OLED_ALTURA_LETRA_PEQUENA + 4, 2, editando);
+            }
         }
 
         // Setinhas nos lados: indicam que girando aparece outro item
         if (total > 1 && !editando)
         {
-            display_oled.fillTriangle(0, 40, 3, 36, 3, 44, SSD1306_WHITE);
-            display_oled.fillTriangle(127, 40, 124, 36, 124, 44, SSD1306_WHITE);
+            const int y_meio = OLED_INICIO_PARTE_AZUL + OLED_ALTURA_AREA_DO_ITEM / 2;
+            display_oled.fillTriangle(0, y_meio, 3, y_meio - 4, 3, y_meio + 4, SSD1306_WHITE);
+            display_oled.fillTriangle(127, y_meio, 124, y_meio - 4, 124, y_meio + 4, SSD1306_WHITE);
         }
+        desenhar_barra_da_dica(rodape);
         display_oled.display();  // manda o desenho para o display
     }
 
-    // Tela de texto: até 5 linhas pequenas (ou letra grande, se forem poucas e curtas)
+    // Tela de texto: até 5 linhas pequenas (ou letra grande, se forem 1 ou 2 linhas curtas)
     void desenhar_linhas(const char* titulo, const char* const* linhas, int quantidade_linhas,
                          const char* rodape) override
     {
         display_oled.clearDisplay();
         display_oled.setTextWrap(false);
-        desenhar_faixa_amarela(titulo, 0, 0, rodape);
-        bool usar_letra_grande = (quantidade_linhas > 0 && quantidade_linhas <= 3);
+        desenhar_titulo(titulo, 0, 0);
+        bool usar_letra_grande = (quantidade_linhas > 0 && quantidade_linhas <= 2);
         for (int i = 0; i < quantidade_linhas; i++)
         {
             if ((int)strlen(linhas[i]) > OLED_LETRAS_GRANDES_POR_LINHA)
@@ -244,21 +294,23 @@ public:
         }
         if (usar_letra_grande)
         {
-            const int y_inicial = OLED_PRIMEIRA_LINHA_AZUL + (OLED_ALTURA_PARTE_AZUL - 16 * quantidade_linhas) / 2;
+            const int y_inicial = y_para_centralizar(OLED_ALTURA_LETRA_GRANDE * quantidade_linhas);
             for (int i = 0; i < quantidade_linhas; i++)
             {
-                escrever_centralizado(linhas[i], y_inicial + 16 * i, 2, false);
+                escrever_centralizado(linhas[i], y_inicial + OLED_ALTURA_LETRA_GRANDE * i, 2, false);
             }
         }
         else
         {
+            // 5 linhas de 8 pixels cabem certinho entre a faixa amarela e a barra da dica
             display_oled.setTextSize(1);
             for (int i = 0; i < quantidade_linhas; i++)
             {
-                display_oled.setCursor(0, OLED_PRIMEIRA_LINHA_AZUL + 1 + 9 * i);  // uma linha a cada 9 pixels
+                display_oled.setCursor(0, OLED_INICIO_PARTE_AZUL + OLED_ALTURA_LETRA_PEQUENA * i);
                 display_oled.print(linhas[i]);
             }
         }
+        desenhar_barra_da_dica(rodape);
         display_oled.display();
     }
 };
@@ -1198,6 +1250,9 @@ void interface_iniciar()
     if (display_oled.begin(SSD1306_SWITCHCAPVCC, ENDERECO_I2C_OLED, true, false))
     {
         tela_escolhida = &tela_oled;
+        // Brilho no máximo (0 a 255; a biblioteca começa em 207): ajuda a ler a faixa amarela
+        display_oled.ssd1306_command(SSD1306_SETCONTRAST);
+        display_oled.ssd1306_command(255);
     }
     else
     {

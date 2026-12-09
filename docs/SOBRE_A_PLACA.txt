@@ -1,0 +1,193 @@
+===============================================================================
+  SOBRE A PLACA - MÁQUINA SEPARADORA DE TAMPAS
+  TCC Técnico em Eletrônica - ETE Monteiro Lobato (CIMOL), 2026
+  Gabriel Ricardo Haag Gil e Laura Rafaely Barboza dos Santos
+===============================================================================
+
+Este arquivo descreve a parte elétrica da máquina: as duas placas de circuito
+impresso, a alimentação, cada circuito de entrada e de saída e as ligações
+com o ESP32.
+
+
+-------------------------------------------------------------------------------
+1. VISÃO GERAL
+-------------------------------------------------------------------------------
+
+O projeto começou com uma placa de dupla face de 100 x 100 mm. Como a
+fabricação caseira não garante uma dupla face confiável, o layout foi
+dividido em DUAS PLACAS DE FACE SIMPLES:
+
+  PLACA DE CONTROLE (só 3,3 V)
+    - ESP32 DevKit V1 de 30 pinos, em soquete;
+    - barramento I2C: sensor de cor AS7341, display OLED e PCA9685;
+    - entradas dos 4 sensores IR, do encoder e do botão de emergência;
+    - resistores de pull-up de 10 kOhm nos GPIO 34, 35, 36 e 39.
+
+  PLACA DE POTÊNCIA (12 V e 5 V)
+    - entrada de 12 V com fusível rearmável PTC de 3 A e capacitor de 470 uF;
+    - conversor buck de 12 V para 5 V;
+    - MOSFETs IRFZ44N dos motores de vibração, com diodos 1N4007;
+    - optoacopladores PC817 (vibração e sensor indutivo);
+    - transistor BC337 do LED de iluminação;
+    - jumper que escolhe se os motores de vibração recebem 12 V ou 5 V.
+
+A divisão afasta o ruído dos motores do ESP32: só sinais de 3,3 V passam de
+uma placa para a outra. O ESP32 fica em soquete, o que permitiu trocar a
+placa queimada sem dessoldar.
+
+O driver do motor de passo, que no projeto original (A4988 e depois TMC2209)
+ficava em soquete na placa de potência, passou a ser o módulo externo TB6600,
+ligado ao ESP32 por três sinais: PUL, DIR e ENA.
+
+
+-------------------------------------------------------------------------------
+2. ALIMENTAÇÃO
+-------------------------------------------------------------------------------
+
+  Fonte de 12 V -> PTC 3 A -> capacitor 470 uF -> barramento de 12 V
+     |-> driver TB6600 do motor de passo
+     |-> motores de vibração (ou 5 V, pelo jumper)
+     |-> sensor indutivo LJ30A3-10
+     |-> conversor buck 12 V -> 5 V -> pino VIN do ESP32 e LED de iluminação
+                                         |
+                                         |-> regulador da placa do ESP32: 3,3 V
+                                             para os módulos I2C, sensores IR
+                                             e encoder
+
+  Fonte de 5 V SEPARADA -> borne V+ do PCA9685 -> servos
+     (os picos de corrente dos servos não podem passar pelo ESP32)
+
+O GND é comum a todos os circuitos, inclusive o GND da fonte dos servos, para
+que os sinais tenham a mesma referência.
+
+Cuidados:
+  - os pinos do ESP32 trabalham com 3,3 V e não toleram 5 V nem 12 V;
+  - o ESP32 deve ser alimentado por uma fonte de cada vez (VIN ou USB);
+  - no PCA9685, o VCC (lógica) vai no 3,3 V e o V+ (servos) em 5 a 6 V,
+    nunca em 12 V.
+
+
+-------------------------------------------------------------------------------
+3. CIRCUITOS
+-------------------------------------------------------------------------------
+
+3.1 Sensor indutivo (metal) -> GPIO 34
+  A saída do sensor é de 12 V. Ela acende o LED do PC817 por um resistor de
+  1,5 kOhm: (12 - 1,2) V / 1,5 kOhm = cerca de 7 mA. Do outro lado, o
+  fototransistor puxa o GPIO 34 para o GND contra um pull-up de 10 kOhm para
+  3,3 V (só 0,33 mA). Resultado: nível BAIXO = tem metal. O optoacoplador
+  isola os 12 V do ESP32.
+
+3.2 Motores de vibração (alimentador) -> GPIO 33 e 14 (PWM 1 kHz)
+  O pino do ESP32 acende o LED do PC817 por 330 Ohm: (3,3 - 1,2) V / 330 Ohm
+  = cerca de 6,4 mA. O emissor do fototransistor alimenta o gate do IRFZ44N,
+  que tem 2,2 kOhm para o GND. Com isso o gate recebe perto de 12 V e o
+  MOSFET conduz por completo (a resistência dele é especificada com 10 V no
+  gate; com 3,3 V direto do ESP32 ele conduziria só em parte e esquentaria).
+  O resistor de 2,2 kOhm descarrega o gate e garante o motor desligado.
+  O MOSFET fica no lado baixo (liga o motor ao GND) e o diodo 1N4007, em
+  antiparalelo com o motor, protege contra o pico de tensão ao desligar.
+  Com 1 A no motor, o MOSFET dissipa cerca de 18 mW (aquece cerca de 1 °C).
+
+3.3 LED de iluminação do sensor de cor -> GPIO 13
+  Transistor BC337 como chave: nível ALTO no pino acende o LED.
+
+3.4 Sensores infravermelhos -> GPIO 35, 36, 16 e 17
+  Módulos com dois LEDs, comparador e trimpot de sensibilidade, alimentados
+  com 3,3 V. Saída em nível BAIXO quando há uma tampa à frente. Os GPIO 35 e
+  36 não têm pull-up interno (usam o resistor da placa); os GPIO 16 e 17 têm.
+  O menu escolhe qual sensor é o de entrada e qual é o de saída.
+
+3.5 Botão de emergência -> GPIO 39
+  Contato normalmente fechado (NF) ligado ao GND, com pull-up de 10 kOhm.
+  Botão apertado OU fio solto = pino em nível ALTO = máquina para. É uma
+  falha segura: o defeito leva ao estado seguro.
+
+3.6 Encoder KY-040 -> GPIO 18 (CLK), 19 (DT) e 5 (botão)
+  Alimentado com 3,3 V.
+
+3.7 Barramento I2C -> GPIO 21 (SDA) e 22 (SCL), 100 kHz
+  Endereços: AS7341 = 0x39, display OLED = 0x3C, PCA9685 = 0x40 (ele também
+  responde em 0x70). A velocidade de 100 kHz tolera fios mais longos; ela
+  sobe para 400 kHz só enquanto o display é desenhado.
+
+3.8 Driver TB6600 do motor de passo -> GPIO 26 (PUL), 27 (DIR), 25 (ENA)
+  As entradas do TB6600 são optoacopladas: PUL+, DIR+ e ENA+ nos GPIO,
+  PUL-, DIR- e ENA- no GND do ESP32. VCC e GND do driver na fonte de 12 V.
+  Chaves DIP:
+    S1 OFF, S2 ON, S3 OFF  -> 1/8 de passo = 1600 micropassos por volta
+    S4 ON,  S5 ON, S6 OFF  -> 1,5 A (pico de 1,7 A)
+  Nunca ligar ou desligar o motor com a fonte ligada.
+
+3.9 Servos dos desviadores -> placa PCA9685 (I2C)
+  Até 7 servos MG90S, um por destino (metal e seis cores), em canais
+  escolhidos pelo menu. Pulso de 50 Hz, entre 500 e 2500 us.
+
+3.10 Saída reserva -> GPIO 32 (PWM)
+  Para um motor CC extra, se for preciso.
+
+
+-------------------------------------------------------------------------------
+4. TABELA DE PINOS DO ESP32
+-------------------------------------------------------------------------------
+
+  GPIO  Ligação                       GPIO  Ligação
+  ----  ----------------------------  ----  ----------------------------
+  21    SDA (I2C)                     22    SCL (I2C)
+  26    PUL+ do TB6600                27    DIR+ do TB6600
+  25    ENA+ do TB6600                13    LED de iluminação (BC337)
+  33    Vibração 1 (PWM)              14    Vibração 2 (PWM)
+  32    Motor CC reserva (PWM)        34    Sensor indutivo (PC817)
+  39    Botão de emergência (NF)      35    IR1
+  36    IR2                           16    IR3
+  17    IR4                           18    Encoder CLK
+  19    Encoder DT                     5    Encoder SW (botão)
+
+  GPIO 34, 35, 36 e 39: só entrada, sem pull-up interno (10 kOhm na placa).
+
+
+-------------------------------------------------------------------------------
+5. REGRAS DO LAYOUT (FABRICAÇÃO CASEIRA)
+-------------------------------------------------------------------------------
+
+  - trilhas de 0,7 mm, folga de 0,5 mm entre trilhas;
+  - furos de 1,0 mm, feitos com brocas de 1,0 e 1,2 mm;
+  - ilhas quadradas, que aderem melhor na corrosão;
+  - transferência térmica de toner e corrosão com percloreto de ferro.
+
+Pela norma IPC-2221 (camadas externas), com cobre de 35 um e aquecimento de
+10 °C, a trilha de 0,7 mm aguenta cerca de 1,8 A. Para 1 A bastariam 0,30 mm;
+para 3 A seriam necessários 1,37 mm.
+
+
+-------------------------------------------------------------------------------
+6. PROBLEMAS DE HARDWARE E O QUE APRENDEMOS
+-------------------------------------------------------------------------------
+
+  - Driver A4988 e depois TMC2209 danificados: troca pelo módulo TB6600.
+  - ESP32 queimado: troca da placa (que fica em soquete) e medição do 3,3 V
+    antes de ligar.
+  - Emergência disparando sozinha: o GPIO 39 não tem pull-up interno; foi
+    colocado o resistor externo de 10 kOhm.
+  - MOSFET esquentando com o gate a 5 V: o gate passou a receber 12 V pelo
+    optoacoplador.
+  - PCA9685 sumindo do I2C: mau contato nos fios jumper.
+  - Servos sem movimento com o PCA9685 respondendo no I2C: ainda não
+    resolvido. Conferir a tensão no borne V+ (5 a 6 V com o servo ligado), o
+    GND da fonte dos servos ligado ao GND do ESP32 e a posição do conector
+    do servo (fio marrom no GND, na borda da placa).
+
+
+-------------------------------------------------------------------------------
+7. ARQUIVOS DO PROJETO (KiCad)
+-------------------------------------------------------------------------------
+
+  Placa_Controle_ESP32/   placa de controle, face simples (versão final)
+  Placa_Potencia/         placa de potência, face simples (versão final)
+  Tcc_PCB/                placa única de dupla face, 100 x 100 mm (versão
+                          anterior à divisão; não foi confeccionada)
+  Placa_ESP_minima/       placa mínima do ESP32, usada nos testes
+
+Cada projeto tem o esquema (.kicad_sch), o layout (.kicad_pcb) e a pasta
+"fabricacao", com os PDFs do cobre para a transferência de toner, a
+serigrafia e as vistas 3D.
